@@ -9,6 +9,8 @@ import time
 import ui
 import pipeline
 from reference_library import ensure_reference_library
+import supabase_store
+import auth_ui
 
 # Carrega variáveis de ambiente
 load_dotenv()
@@ -20,6 +22,22 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 ui.inject_css()
+
+# Com o Supabase configurado, o site exige login (cada pessoa tem seu histórico).
+# Sem ele (desenvolvimento local), o app abre direto e quem usa é tratado como administrador.
+if supabase_store.is_enabled():
+    try:
+        supabase_store.check_connection()
+    except Exception as e:
+        st.error(f"Não foi possível conectar ao banco de dados (Supabase): {e}")
+        st.stop()
+    current_user = auth_ui.require_login()
+    is_admin = current_user["is_admin"]
+else:
+    current_user, is_admin = None, True
+
+if "conversation_id" not in st.session_state:
+    st.session_state.conversation_id = None
 
 # Inicializa os serviços
 @st.cache_resource
@@ -53,6 +71,33 @@ if "search_results" not in st.session_state:
 # BARRA LATERAL (SIDEBAR — MONITOR DE COTA & CONFIGURAÇÕES)
 # ==============================================================================
 with st.sidebar:
+    if current_user:
+        st.markdown(f"**{current_user['nome']}**  \n<span style='font-size:0.8rem;opacity:0.7'>{current_user['email']}</span>",
+                    unsafe_allow_html=True)
+        col_new, col_out = st.columns(2)
+        if col_new.button("＋ Nova", use_container_width=True, help="Começar uma nova conversa"):
+            st.session_state.messages, st.session_state.conversation_id = [], None
+            st.rerun()
+        if col_out.button("Sair", use_container_width=True):
+            auth_ui.logout()
+            st.rerun()
+
+        conversations = supabase_store.list_conversations(current_user["id"])
+        if conversations:
+            st.markdown("##### 🕘 Suas conversas")
+            for conv in conversations:
+                active = conv["id"] == st.session_state.conversation_id
+                if st.button(("▸ " if active else "") + conv["titulo"][:48], key=f"conv_{conv['id']}",
+                             use_container_width=True, type="secondary"):
+                    st.session_state.conversation_id = conv["id"]
+                    st.session_state.messages = supabase_store.load_messages(current_user["id"], conv["id"])
+                    st.rerun()
+            if st.session_state.conversation_id and st.button("🗑️ Apagar conversa aberta", use_container_width=True):
+                supabase_store.delete_conversation(current_user["id"], st.session_state.conversation_id)
+                st.session_state.messages, st.session_state.conversation_id = [], None
+                st.rerun()
+        st.divider()
+
     st.markdown("### 🤖 Inteligência artificial")
 
     provider = st.radio(
@@ -132,11 +177,13 @@ with st.sidebar:
     with col_s2:
         st.metric(label="Artigos Salvos", value=stats["total_articles"])
 
-    if stats["total_chunks"] > 0:
-        if st.button("🔄 Restaurar Acervo Padrão-Ouro", use_container_width=True):
+    if is_admin and stats["total_chunks"] > 0:
+        if st.button("🔄 Restaurar acervo padrão", use_container_width=True,
+                     help="Remove artigos salvos e livros enviados; mantém manuais, Compêndio e Biblioteca de Referência."):
             rag.clear_database()
+            ensure_reference_library(rag, academic)
             st.session_state.search_results = []
-            st.success("Acervo restaurado para o Compêndio Clínico Padrão-Ouro!")
+            st.success("Acervo restaurado.")
             st.rerun()
 
     st.divider()
@@ -157,7 +204,7 @@ with col_head1:
 with col_head2:
     if st.session_state.messages:
         if st.button("＋ Nova conversa", use_container_width=True):
-            st.session_state.messages = []
+            st.session_state.messages, st.session_state.conversation_id = [], None
             st.rerun()
 
 # Fora das abas, a caixa de pergunta fica fixa no rodapé da página
@@ -234,8 +281,20 @@ with nav_chat:
 
     user_query = chat_query
 
+    def persist(msg):
+        """Salva a mensagem no histórico do usuário (Supabase). Falhas não interrompem a resposta."""
+        if not current_user:
+            return
+        try:
+            if not st.session_state.conversation_id:
+                st.session_state.conversation_id = supabase_store.create_conversation(current_user["id"], user_query)
+            supabase_store.add_message(current_user["id"], st.session_state.conversation_id, msg)
+        except Exception as e:
+            st.toast(f"Não foi possível salvar no histórico: {e}")
+
     if user_query:
         st.session_state.messages.append({"role": "user", "content": user_query})
+        persist(st.session_state.messages[-1])
         with st.chat_message("user", avatar="🧑"):
             with st.container(key=f"umsg_{len(st.session_state.messages) - 1}"):
                 st.markdown(user_query)
@@ -293,6 +352,7 @@ with nav_chat:
             ui.render_meta(meta_items(new_msg))
             ui.render_sources(sources_found)
             st.session_state.messages.append(new_msg)
+            persist(new_msg)
 
     ui.render_disclaimer()
 
@@ -343,7 +403,9 @@ with nav_coletor:
     if st.session_state.search_results:
         st.write(f"#### 📄 Artigos Encontrados ({len(st.session_state.search_results)})")
 
-        if st.button("📥 Salvar TODOS os Artigos Encontrados no Acervo Permanente", use_container_width=True):
+        if not is_admin:
+            st.info("🔒 Só o administrador pode salvar artigos no acervo compartilhado. Você pode abrir e ler os artigos pelos links.")
+        if is_admin and st.button("📥 Salvar TODOS os Artigos Encontrados no Acervo Permanente", use_container_width=True):
             pbar = st.progress(0)
             status_box = st.empty()
             total_indexed = 0
@@ -365,7 +427,7 @@ with nav_coletor:
                 badge_doi = f"**DOI:** [{art['doi']}](https://doi.org/{art['doi']})" if art.get("doi") else ""
                 st.markdown(f"**Origem:** `{art['source_repo']}` | {badge_doi}")
 
-                if st.button(f"📥 Salvar este Artigo no Acervo Permanente", key=f"btn_save_coletor_{art['id']}"):
+                if is_admin and st.button(f"📥 Salvar este Artigo no Acervo Permanente", key=f"btn_save_coletor_{art['id']}"):
                     with st.spinner("Extraindo e salvando no banco vetorial..."):
                         chunks = academic.fetch_article_content(art)
                         count = rag.add_article(art, chunks)
@@ -391,14 +453,18 @@ with nav_coletor:
 # ==============================================================================
 with nav_livros:
     st.markdown("### Livros e Compêndio em PDF")
-    st.info("📘 **Compêndio Clínico Integrado Automaticamente:** O OdontoMind já vem com um Compêndio Clínico Padrão-Ouro de 10 páginas cobrindo **Cirurgia/Exodontia (Hupp/Peterson), Anestesiologia (Malamed), Farmacologia/Endocardite (Andrade/AHA/CFO), Endodontia (Cohen/Lopes & Siqueira), Periodontia (Lindhe), Dentística (Baratieri) e Patologia Oral (Neville)**. Você também pode adicionar novos capítulos e livros em PDF abaixo!")
+    st.info("📘 O acervo inclui a **Biblioteca de Referência** (diretrizes e revisões Cochrane), os **manuais do Ministério da Saúde** revisados e o **Compêndio OdontoMind** (síntese didática).")
 
-    uploaded_files_main = st.file_uploader(
-        "Selecione um ou mais arquivos PDF de livros:",
-        type=["pdf"],
-        accept_multiple_files=True,
-        key="uploader_main"
-    )
+    uploaded_files_main = None
+    if not is_admin:
+        st.caption("🔒 Só o administrador pode adicionar livros ao acervo compartilhado.")
+    else:
+        uploaded_files_main = st.file_uploader(
+            "Selecione um ou mais arquivos PDF de livros:",
+            type=["pdf"],
+            accept_multiple_files=True,
+            key="uploader_main"
+        )
 
     if uploaded_files_main:
         if st.button("📥 Processar e Indexar Livros Selecionados", type="primary"):

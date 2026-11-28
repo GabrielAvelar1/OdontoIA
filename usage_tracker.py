@@ -3,6 +3,8 @@ import json
 import datetime
 from typing import Dict, Any
 
+import supabase_store
+
 USAGE_FILE = os.path.join(os.path.dirname(__file__), "documents", "usage_stats.json")
 
 def get_today_usage() -> Dict[str, Any]:
@@ -15,6 +17,13 @@ def get_today_usage() -> Dict[str, Any]:
         "rpm_limit": 15
     }
     
+    if supabase_store.is_enabled():
+        try:
+            default_data["requests_today"] = supabase_store.usage_today()
+        except Exception as e:
+            print(f"Aviso ao ler cota no Supabase: {e}")
+        return default_data
+
     if not os.path.exists(USAGE_FILE):
         return default_data
         
@@ -30,6 +39,12 @@ def get_today_usage() -> Dict[str, Any]:
 
 def increment_usage() -> int:
     """Registra uma nova consulta realizada hoje e retorna o total acumulado."""
+    if supabase_store.is_enabled():
+        try:
+            return supabase_store.increment_usage()
+        except Exception as e:
+            print(f"Aviso ao registrar cota no Supabase: {e}")
+            return 0
     today_str = datetime.date.today().isoformat()
     data = get_today_usage()
     

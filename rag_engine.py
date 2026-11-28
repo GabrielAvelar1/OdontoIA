@@ -7,6 +7,7 @@ from pypdf import PdfReader
 import chromadb
 from chromadb.utils import embedding_functions
 from create_sample_library import generate_sample_pdf, PDF_FILENAME
+import supabase_store
 
 # Configurações do Banco Vetorial Local (ChromaDB)
 CHROMA_DATA_PATH = os.path.join(os.path.dirname(__file__), "chroma_db")
@@ -65,15 +66,24 @@ def extract_search_tokens(query: str) -> List[str]:
 
 
 class OdontoRAG:
-    def __init__(self):
-        self.chroma_client = chromadb.PersistentClient(path=CHROMA_DATA_PATH)
+    def __init__(self, use_supabase: Optional[bool] = None):
         self.embedding_fn = embedding_functions.DefaultEmbeddingFunction()
-        self.collection = self.chroma_client.get_or_create_collection(
+        self.use_supabase = supabase_store.is_enabled() if use_supabase is None else use_supabase
+        if self.use_supabase:
+            # Acervo permanente no Supabase (sobrevive a reinícios do servidor)
+            self.chroma_client = None
+            self.collection = supabase_store.SupabaseCollection(self.embedding_fn)
+        else:
+            self.chroma_client = chromadb.PersistentClient(path=CHROMA_DATA_PATH)
+            self.collection = self._open_chroma_collection()
+        self.ensure_seed_library()
+
+    def _open_chroma_collection(self):
+        return self.chroma_client.get_or_create_collection(
             name="acervo_odontologia",
             embedding_function=self.embedding_fn,
             metadata={"description": "Acervo de livros, diretrizes e artigos de Odontologia"}
         )
-        self.ensure_seed_library()
 
     def ensure_seed_library(self):
         """
@@ -90,8 +100,11 @@ class OdontoRAG:
             except Exception:
                 pass
 
-        # Remove do banco trechos de PDFs que não existem mais na pasta documents/
+        # Remove do banco trechos de PDFs que não existem mais na pasta documents/.
+        # No Supabase não: PDFs enviados pelo site não ficam no disco do servidor, só no banco.
         try:
+            if self.use_supabase:
+                raise StopIteration
             all_meta = self.collection.get(include=["metadatas"])
             orphan_sources = {
                 m.get("source") for m in all_meta.get("metadatas", [])
@@ -101,6 +114,8 @@ class OdontoRAG:
             }
             for src in orphan_sources:
                 self.collection.delete(where={"source": src})
+        except StopIteration:
+            pass
         except Exception as e:
             print(f"Aviso ao limpar trechos órfãos: {e}")
 
@@ -260,6 +275,9 @@ class OdontoRAG:
 
     def _record_indexed_article(self, article: Dict[str, Any], chunks_count: int):
         """Armazena histórico de artigos indexados para exibir no painel."""
+        if self.use_supabase:
+            supabase_store.save_article_record(article, chunks_count)
+            return
         articles = self.get_indexed_articles()
         art_key = article.get("id") or article.get("pmid") or article.get("title")
         articles = [a for a in articles if (a.get("id") or a.get("pmid") or a.get("title")) != art_key]
@@ -271,6 +289,12 @@ class OdontoRAG:
 
     def get_indexed_articles(self) -> List[Dict[str, Any]]:
         """Retorna a lista de artigos científicos indexados."""
+        if self.use_supabase:
+            try:
+                return supabase_store.list_saved_articles()
+            except Exception as e:
+                print(f"Aviso ao ler artigos salvos: {e}")
+                return []
         if not os.path.exists(INDEXED_ARTICLES_FILE):
             return []
         try:
@@ -367,7 +391,11 @@ class OdontoRAG:
     def get_stats(self) -> Dict[str, Any]:
         """Retorna estatísticas sobre o acervo indexado."""
         total_chunks = self.collection.count()
-        pdf_files = [f for f in os.listdir(DOCUMENTS_PATH) if f.lower().endswith(('.pdf', '.txt'))]
+        if self.use_supabase:
+            corpus = self._load_corpus()
+            pdf_files = sorted({m.get("source") for m in corpus["metas"] if m and m.get("doc_type") == "pdf" and m.get("source")})
+        else:
+            pdf_files = [f for f in os.listdir(DOCUMENTS_PATH) if f.lower().endswith(('.pdf', '.txt'))]
         articles = self.get_indexed_articles()
         return {
             "total_chunks": total_chunks,
@@ -378,7 +406,17 @@ class OdontoRAG:
         }
 
     def clear_database(self):
-        """Reinicia o acervo mantendo o Compêndio Padrão-Ouro disponível."""
+        """Reinicia o acervo: remove artigos salvos e livros enviados e reindexa os PDFs padrão.
+        A Biblioteca de Referência é mantida (no Supabase) ou reindexada pelo app (no ChromaDB)."""
+        if self.use_supabase:
+            data = self.collection.get(include=["metadatas"])
+            to_delete = [i for i, m in zip(data["ids"], data["metadatas"]) if (m or {}).get("collection") != "referencia"]
+            for k in range(0, len(to_delete), 200):
+                self.collection.delete(ids=to_delete[k:k + 200])
+            supabase_store.clear_saved_articles()
+            self._corpus_cache = None
+            self.ensure_seed_library()
+            return
         self.chroma_client.delete_collection("acervo_odontologia")
         self.collection = self.chroma_client.get_or_create_collection(
             name="acervo_odontologia",
