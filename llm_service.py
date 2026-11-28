@@ -212,7 +212,7 @@ def _missing_key_answer(provider: str) -> str:
     info = PROVIDERS.get(provider, {})
     return (
         f"⚠️ **Falta a chave de API do {info.get('label', provider)}.**\n\n"
-        f"Cole sua chave na barra lateral (crie uma em {info.get('key_url', 'site do provedor')})."
+        f"Cole sua chave no menu de IA, abaixo da pergunta (crie uma em {info.get('key_url', 'site do provedor')})."
     )
 
 
@@ -265,7 +265,7 @@ def _stream_openai(user_prompt: str, key: str, model_name: Optional[str], meta: 
         return
     model = (model_name or "").strip()
     if not model:
-        yield "⚠️ Digite o nome do modelo da OpenAI na barra lateral."
+        yield "⚠️ Digite o nome do modelo da OpenAI no menu de IA, abaixo da pergunta."
         return
     try:
         client = OpenAI(api_key=key)

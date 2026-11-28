@@ -1,3 +1,4 @@
+import logging
 import os
 import streamlit as st
 from dotenv import load_dotenv
@@ -67,6 +68,15 @@ if "messages" not in st.session_state:
 if "search_results" not in st.session_state:
     st.session_state.search_results = []
 
+# Vem antes da barra lateral para `busy` travar também os botões dela; st.bottom mantém a caixa no rodapé
+with st.bottom:
+    chat_query = st.chat_input(
+        "Pergunte sobre condutas, técnicas, fármacos, doses ou evidências...",
+        submit_mode="disable",
+    )
+    # Qualquer clique no meio da resposta recarregaria a página e interromperia a IA
+    busy = bool(chat_query)
+
 # ==============================================================================
 # BARRA LATERAL (SIDEBAR — MONITOR DE COTA & CONFIGURAÇÕES)
 # ==============================================================================
@@ -75,10 +85,10 @@ with st.sidebar:
         st.markdown(f"**{current_user['nome']}**  \n<span style='font-size:0.8rem;opacity:0.7'>{current_user['email']}</span>",
                     unsafe_allow_html=True)
         col_new, col_out = st.columns(2)
-        if col_new.button("＋ Nova", use_container_width=True, help="Começar uma nova conversa"):
+        if col_new.button("＋ Nova", use_container_width=True, disabled=busy, help="Começar uma nova conversa"):
             st.session_state.messages, st.session_state.conversation_id = [], None
             st.rerun()
-        if col_out.button("Sair", use_container_width=True):
+        if col_out.button("Sair", use_container_width=True, disabled=busy):
             auth_ui.logout()
             st.rerun()
 
@@ -88,11 +98,11 @@ with st.sidebar:
             for conv in conversations:
                 active = conv["id"] == st.session_state.conversation_id
                 if st.button(("▸ " if active else "") + conv["titulo"][:48], key=f"conv_{conv['id']}",
-                             use_container_width=True, type="secondary"):
+                             use_container_width=True, type="secondary", disabled=busy):
                     st.session_state.conversation_id = conv["id"]
                     st.session_state.messages = supabase_store.load_messages(current_user["id"], conv["id"])
                     st.rerun()
-            if st.session_state.conversation_id and st.button("🗑️ Apagar conversa aberta", use_container_width=True):
+            if st.session_state.conversation_id and st.button("🗑️ Apagar conversa aberta", use_container_width=True, disabled=busy):
                 supabase_store.delete_conversation(current_user["id"], st.session_state.conversation_id)
                 st.session_state.messages, st.session_state.conversation_id = [], None
                 st.rerun()
@@ -125,7 +135,7 @@ with st.sidebar:
         st.metric(label="Artigos Salvos", value=stats["total_articles"])
 
     if is_admin and stats["total_chunks"] > 0:
-        if st.button("🔄 Restaurar acervo padrão", use_container_width=True,
+        if st.button("🔄 Restaurar acervo padrão", use_container_width=True, disabled=busy,
                      help="Remove artigos salvos e livros enviados; mantém manuais, Compêndio e Biblioteca de Referência."):
             rag.clear_database()
             ensure_reference_library(rag, academic)
@@ -150,7 +160,7 @@ with col_head1:
     ui.render_brand()
 with col_head2:
     if st.session_state.messages:
-        if st.button("＋ Nova conversa", use_container_width=True):
+        if st.button("＋ Nova conversa", use_container_width=True, disabled=busy):
             st.session_state.messages, st.session_state.conversation_id = [], None
             st.rerun()
 
@@ -180,13 +190,6 @@ for _provider in PROVIDERS:
             st.session_state[_key] = st.session_state[_key]
 
 with st.bottom:
-    chat_query = st.chat_input(
-        "Pergunte sobre condutas, técnicas, fármacos, doses ou evidências...",
-        submit_mode="disable",
-    )
-    # Trocar uma opção no meio da resposta recarregaria a página e interromperia a IA
-    busy = bool(chat_query)
-
     with st.container(key="composer_tools", horizontal=True, gap="small"):
         mode_option = st.session_state.search_mode
         with st.popover(
@@ -301,20 +304,20 @@ with nav_chat:
 
     user_query = chat_query
 
-    def persist(msg):
-        """Salva a mensagem no histórico do usuário (Supabase). Falhas não interrompem a resposta."""
+    def persist(*msgs):
+        """Salva as mensagens, em ordem, no histórico do usuário (Supabase). Falhas não interrompem a resposta."""
         if not current_user:
             return
         try:
             if not st.session_state.conversation_id:
                 st.session_state.conversation_id = supabase_store.create_conversation(current_user["id"], user_query)
-            supabase_store.add_message(current_user["id"], st.session_state.conversation_id, msg)
+            for msg in msgs:
+                supabase_store.add_message(current_user["id"], st.session_state.conversation_id, msg)
         except Exception as e:
             st.toast(f"Não foi possível salvar no histórico: {e}")
 
     if user_query:
         st.session_state.messages.append({"role": "user", "content": user_query})
-        persist(st.session_state.messages[-1])
         with st.chat_message("user", avatar="🧑"):
             with st.container(key=f"umsg_{len(st.session_state.messages) - 1}"):
                 st.markdown(user_query)
@@ -324,26 +327,25 @@ with nav_chat:
             mode_label = MODE_LABELS[mode_option]
             status_label = "Pesquisando na literatura..." if mode_option == "live" else "Pesquisando no seu acervo..."
 
-            with st.status(status_label, expanded=False) as status:
-                if mode_option == "live":
-                    status.write("Planejando os descritores e consultando PubMed, SciELO, Europe PMC e a Biblioteca de Referência...")
-                search = pipeline.search(user_query, mode_option, repo_choice, history, active_key, rag, academic)
-                sources_found = search["chunks"]
-                label = f"{len(sources_found)} trechos selecionados"
-                if search["articles_found"]:
-                    label = f"{search['articles_found']} artigos analisados · " + label
-                label += " · ⚡ busca em cache" if search["cached"] else f" · {search['seconds']:.0f} s"
-                status.update(label=label, state="complete")
+            try:
+                with st.status(status_label, expanded=False) as status:
+                    if mode_option == "live":
+                        status.write("Planejando os descritores e consultando PubMed, SciELO, Europe PMC e a Biblioteca de Referência...")
+                    search = pipeline.search(user_query, mode_option, repo_choice, history, active_key, rag, academic)
+                    sources_found = search["chunks"]
+                    label = f"{len(sources_found)} trechos selecionados"
+                    if search["articles_found"]:
+                        label = f"{search['articles_found']} artigos analisados · " + label
+                    label += " · ⚡ busca em cache" if search["cached"] else f" · {search['seconds']:.0f} s"
+                    status.update(label=label, state="complete")
 
-            meta = {}
-            t_answer = time.time()
-            cached = pipeline.get_cached_answer(user_query, provider, model_choice, history, sources_found)
-            if cached:
-                answer, meta["model_used"] = cached
-                meta["cached"] = True
-            else:
-                placeholder = st.empty()
-                with placeholder.container():
+                meta = {}
+                t_answer = time.time()
+                cached = pipeline.get_cached_answer(user_query, provider, model_choice, history, sources_found)
+                if cached:
+                    answer, meta["model_used"] = cached
+                    meta["cached"] = True
+                else:
                     answer = st.write_stream(stream_answer(
                         query=user_query,
                         context_chunks=sources_found,
@@ -353,24 +355,30 @@ with nav_chat:
                         meta=meta,
                         provider=provider,
                     ))
-                placeholder.empty()
-                answer = answer if isinstance(answer, str) else "".join(map(str, answer))
-                pipeline.store_answer(user_query, provider, model_choice, history, sources_found, answer, meta.get("model_used"))
+                    answer = answer if isinstance(answer, str) else "".join(map(str, answer))
+                    pipeline.store_answer(user_query, provider, model_choice, history, sources_found, answer, meta.get("model_used"))
 
-            new_msg = {
-                "role": "assistant",
-                "content": answer,
-                "sources": sources_found,
-                "keywords": search.get("keywords"),
-                "intent": search.get("intent"),
-                "mode": mode_label,
-                "articles_found": search.get("articles_found"),
-                "model_used": meta.get("model_used"),
-                "timing": "⚡ resposta em cache" if meta.get("cached") else
-                          f"⏱ busca {search['seconds']:.0f} s · resposta {time.time() - t_answer:.0f} s",
-            }
+                new_msg = {
+                    "role": "assistant",
+                    "content": answer,
+                    "sources": sources_found,
+                    "keywords": search.get("keywords"),
+                    "intent": search.get("intent"),
+                    "mode": mode_label,
+                    "articles_found": search.get("articles_found"),
+                    "model_used": meta.get("model_used"),
+                    "timing": "⚡ resposta em cache" if meta.get("cached") else
+                              f"⏱ busca {search['seconds']:.0f} s · resposta {time.time() - t_answer:.0f} s",
+                }
+            except Exception:
+                logging.exception("Falha ao buscar ou responder")
+                new_msg = {
+                    "role": "assistant",
+                    "content": "❌ Não foi possível concluir a resposta. Tente de novo ou troque "
+                               "onde pesquisar ou a IA, abaixo da pergunta.",
+                }
             st.session_state.messages.append(new_msg)
-            persist(new_msg)
+            persist(*st.session_state.messages[-2:])
             # Redesenha a partir do histórico: libera os controles do rodapé e atualiza "Suas conversas"
             st.rerun()
 
