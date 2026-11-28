@@ -195,6 +195,45 @@ def send_password_reset(email: str) -> None:
     auth_client().auth.reset_password_for_email(email)
 
 
+SESSION_DAYS = 30
+
+
+def _hash_token(token: str) -> str:
+    import hashlib
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def create_session(user_id: str) -> str:
+    """Cria uma sessão persistente e devolve o código que vai para o cookie (o banco guarda só o hash)."""
+    import datetime as dt
+    import secrets
+    token = secrets.token_urlsafe(32)
+    expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=SESSION_DAYS)
+    admin().table("om_sessions").insert({
+        "token_hash": _hash_token(token), "user_id": user_id, "expira_em": expires.isoformat(),
+    }).execute()
+    return token
+
+
+def resolve_session(token: str) -> Optional[Dict[str, Any]]:
+    """Devolve o usuário dono do código do cookie, se a sessão existir e não tiver expirado."""
+    import datetime as dt
+    if not token or len(token) > 200:
+        return None
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    rows = admin().table("om_sessions").select("user_id").eq("token_hash", _hash_token(token)) \
+        .gt("expira_em", now).limit(1).execute().data or []
+    if not rows:
+        return None
+    user = admin().auth.admin.get_user_by_id(rows[0]["user_id"]).user
+    return {"id": user.id, "email": user.email} if user else None
+
+
+def delete_session(token: str) -> None:
+    if token:
+        admin().table("om_sessions").delete().eq("token_hash", _hash_token(token)).execute()
+
+
 def get_profile(user_id: str) -> Dict[str, Any]:
     rows = admin().table("om_profiles").select("nome, is_admin").eq("id", user_id).execute().data or []
     return rows[0] if rows else {"nome": "", "is_admin": False}

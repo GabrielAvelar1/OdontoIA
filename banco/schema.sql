@@ -93,6 +93,16 @@ create trigger om_on_auth_user_created
   after insert on auth.users
   for each row execute function public.om_handle_new_user();
 
+-- Sessões de login persistentes ("manter conectado" ao recarregar a página).
+-- O navegador guarda um código aleatório; aqui fica só o hash SHA-256 dele.
+create table if not exists public.om_sessions (
+  token_hash text primary key,
+  user_id uuid not null references auth.users (id) on delete cascade,
+  expira_em timestamptz not null,
+  criado_em timestamptz not null default now()
+);
+create index if not exists om_sessions_user_idx on public.om_sessions (user_id);
+
 -- =============================================================================
 -- Segurança (Row Level Security)
 -- O app acessa o banco pelo servidor com a chave secreta. As políticas abaixo
@@ -105,6 +115,7 @@ alter table public.om_messages enable row level security;
 alter table public.om_chunks enable row level security;
 alter table public.om_saved_articles enable row level security;
 alter table public.om_usage enable row level security;
+alter table public.om_sessions enable row level security;
 
 drop policy if exists "perfil: dono lê" on public.om_profiles;
 create policy "perfil: dono lê" on public.om_profiles
