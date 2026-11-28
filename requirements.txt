@@ -8,4 +8,4 @@ python-dotenv>=1.0.0
 reportlab>=4.0.0
 truststore>=0.9.0
 anthropic>=2.14.0
-supabase>=2.34.0
+supabase==2.34.1  # 3.0 (alfa) removeu create_client; fixar evita que o Python 3.14 instale a alfa
