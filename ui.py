@@ -9,15 +9,17 @@ import streamlit as st
 CSS = """
 <style>
 :root {
-  --om-ink: #13302D;
-  --om-muted: #5B6B68;
-  --om-surface: #FFFFFF;
-  --om-canvas: #F7F5F0;
-  --om-line: #DAD5C9;
-  --om-teal: #0B6E66;
-  --om-teal-soft: #E3F0EC;
-  --om-amber: #8A5A00;
-  --om-amber-soft: #FBF1DC;
+  --om-ink: #E4ECE9;
+  --om-muted: #9DB1AB;
+  --om-surface: #15201E;
+  --om-canvas: #0D1513;
+  --om-line: #263431;
+  --om-teal: #4FD1BC;
+  --om-teal-soft: rgba(79, 209, 188, 0.10);
+  --om-amber: #F2C46B;
+  --om-amber-soft: rgba(242, 196, 107, 0.10);
+  --om-red: #F4978A;
+  --om-red-soft: rgba(244, 151, 138, 0.10);
 }
 
 #MainMenu, footer { visibility: hidden; }
@@ -84,6 +86,29 @@ CSS = """
 }
 [class*="st-key-direct_"] p { font-size: 1.05rem; line-height: 1.6; margin-bottom: 0.25rem; }
 
+/* Selo de origem e certeza (antes da resposta direta) */
+.om-verdict { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; margin: 0 0 0.75rem 0; }
+.om-verdict-item {
+  border: 1px solid var(--om-line); background: var(--om-surface); border-radius: 8px; padding: 0.6rem 0.85rem;
+}
+.om-verdict-label {
+  font-size: 0.7rem; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--om-muted);
+}
+.om-verdict-value { font-weight: 600; font-size: 0.95rem; color: var(--om-ink); margin-top: 0.15rem; }
+.om-verdict-detail { font-size: 0.8rem; color: var(--om-muted); margin-top: 0.1rem; }
+.om-lvl-alta { border-color: rgba(79, 209, 188, 0.45); background: var(--om-teal-soft); }
+.om-lvl-alta .om-verdict-value { color: var(--om-teal); }
+.om-lvl-moderada { border-color: rgba(242, 196, 107, 0.45); background: var(--om-amber-soft); }
+.om-lvl-moderada .om-verdict-value { color: var(--om-amber); }
+.om-lvl-baixa { border-color: rgba(244, 151, 138, 0.45); background: var(--om-red-soft); }
+.om-lvl-baixa .om-verdict-value { color: var(--om-red); }
+.om-meter { display: inline-flex; gap: 3px; margin-right: 0.4rem; vertical-align: 1px; }
+.om-meter i { width: 14px; height: 6px; border-radius: 2px; background: var(--om-line); display: block; }
+.om-lvl-alta .om-meter i { background: var(--om-teal); }
+.om-lvl-moderada .om-meter i:nth-child(-n+2) { background: var(--om-amber); }
+.om-lvl-baixa .om-meter i:first-child { background: var(--om-red); }
+@media (max-width: 640px) { .om-verdict { grid-template-columns: 1fr; } }
+
 /* Citações [F1] no texto */
 .om-cite {
   display: inline-block; font-size: 0.72rem; font-weight: 600; color: var(--om-teal);
@@ -108,7 +133,7 @@ CSS = """
 }
 .om-source-head { display: flex; gap: 0.5rem; align-items: baseline; flex-wrap: wrap; }
 .om-source-id {
-  font-size: 0.75rem; font-weight: 700; color: #FFFFFF; background: var(--om-teal);
+  font-size: 0.75rem; font-weight: 700; color: var(--om-canvas); background: var(--om-teal);
   border-radius: 4px; padding: 0.05rem 0.4rem;
 }
 .om-source-kind { font-size: 0.75rem; color: var(--om-muted); }
@@ -162,9 +187,9 @@ def render_hero() -> None:
   e depois explica, com os trechos originais de cada fonte.</p>
 </div>
 <ol class="om-steps">
-  <li><b>1</b>Resposta direta</li>
-  <li><b>2</b>Explicação completa</li>
-  <li><b>3</b>Nível de evidência</li>
+  <li><b>1</b>Origem e certeza</li>
+  <li><b>2</b>Resposta direta</li>
+  <li><b>3</b>Explicação completa</li>
   <li><b>4</b>Trechos literais e fontes</li>
 </ol>
 """,
@@ -196,7 +221,86 @@ def split_answer(answer: str) -> Dict[str, str]:
     return {"direct": direct, "rest": rest}
 
 
-def render_answer(answer: str, key: str) -> None:
+_CONF_RE = re.compile(r"^\s*\**\s*CONFIAN[ÇC]A\s*:?\**\s*:?\s*\**\s*(Alta|Moderada|Baixa)\**\s*[—–\-:]*\s*(.*)$", re.IGNORECASE | re.MULTILINE)
+_GENERAL_MARK = "conhecimento consolidado"
+
+
+def extract_confidence(answer: str) -> Dict[str, str]:
+    """Lê a linha 'CONFIANÇA: Alta — motivo' que o modelo escreve no topo e a remove do texto."""
+    match = _CONF_RE.search(answer[:400])
+    if not match:
+        return {"level": "", "reason": "", "body": answer}
+    body = (answer[: match.start()] + answer[match.end():]).lstrip()
+    return {"level": match.group(1).capitalize(), "reason": match.group(2).strip(" *_"), "body": body}
+
+
+def compute_basis(answer: str, sources: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Descobre de onde a resposta veio olhando as citações [Fn] que o modelo realmente usou.
+    Não depende da opinião do modelo: conta quais fontes foram citadas e de que tipo são.
+    """
+    cited = set()
+    for group in _CITE_RE.findall(answer):
+        for num in re.findall(r"\d+", group):
+            cited.add(int(num))
+    articles = books = compendio = 0
+    for n in cited:
+        if 1 <= n <= len(sources):
+            src = sources[n - 1]
+            if src.get("doc_type") == "article":
+                articles += 1
+            elif "Compendio_Clinico" in str(src.get("source", "")):
+                compendio += 1
+            else:
+                books += 1
+    has_general = _GENERAL_MARK in answer.lower()
+    total = articles + books + compendio
+
+    if total == 0:
+        return {"icon": "⚠️", "title": "Não baseada nas fontes", "detail": "Conhecimento geral da IA — nenhuma fonte foi citada", "kind": "none"}
+    parts = []
+    if articles:
+        parts.append(f"{articles} artigo{'s' if articles > 1 else ''} científico{'s' if articles > 1 else ''}")
+    if books:
+        parts.append(f"{books} trecho{'s' if books > 1 else ''} de livro ou manual oficial")
+    if compendio:
+        parts.append(f"{compendio} trecho{'s' if compendio > 1 else ''} do Compêndio OdontoMind")
+    if articles and not (books or compendio):
+        title, icon = "Baseada em artigos científicos", "📄"
+    elif articles:
+        title, icon = "Artigos científicos + material didático", "📄"
+    else:
+        title, icon = "Baseada em material didático (não em artigos)", "📘"
+    detail = "Citou " + ", ".join(parts)
+    if has_general:
+        title += " · parte sem fonte"
+        detail += " · algumas frases vêm de conhecimento geral"
+    return {"icon": icon, "title": title, "detail": detail, "kind": "partial" if has_general else "sourced"}
+
+
+def render_verdict(level: str, reason: str, basis: Dict[str, Any]) -> None:
+    level_key = level.lower() if level else ""
+    if level_key not in ("alta", "moderada", "baixa"):
+        level_key, level = "baixa" if basis["kind"] == "none" else "moderada", "Não informada"
+        reason = reason or "O modelo não classificou a certeza desta resposta."
+    meter = '<span class="om-meter" aria-hidden="true"><i></i><i></i><i></i></span>'
+    st.markdown(
+        f'<div class="om-verdict" role="group" aria-label="Origem e certeza da resposta">'
+        f'<div class="om-verdict-item"><div class="om-verdict-label">Origem da resposta</div>'
+        f'<div class="om-verdict-value">{basis["icon"]} {html.escape(basis["title"])}</div>'
+        f'<div class="om-verdict-detail">{html.escape(basis["detail"])}</div></div>'
+        f'<div class="om-verdict-item om-lvl-{level_key}"><div class="om-verdict-label">Nível de certeza</div>'
+        f'<div class="om-verdict-value">{meter}{html.escape(level)}</div>'
+        f'<div class="om-verdict-detail">{html.escape(reason)}</div></div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_answer(answer: str, key: str, sources: Optional[List[Dict[str, Any]]] = None) -> None:
+    conf = extract_confidence(answer)
+    answer = conf["body"]
+    if sources is not None and not answer.lstrip().startswith(("⚠️", "❌")):
+        render_verdict(conf["level"], conf["reason"], compute_basis(answer, sources))
     parts = split_answer(answer)
     if parts["direct"]:
         with st.container(key=f"direct_{key}"):
@@ -225,10 +329,14 @@ def _source_card(idx: int, src: Dict[str, Any]) -> str:
             cite_parts.append(f"Seção: {esc(src.get('page'))}")
         if src.get("doi"):
             cite_parts.append(f"DOI {esc(src.get('doi'))}")
+    elif "Compendio_Clinico" in str(src.get("source", "")):
+        kind = "📘 Compêndio OdontoMind — síntese didática (não é transcrição dos livros)"
+        title_html = "Compêndio Clínico OdontoMind"
+        cite_parts = [f"Página {esc(src.get('page'))}", "baseado em Malamed, Hupp/Peterson, Andrade, Cohen, Lindhe, Baratieri e Neville"]
     else:
-        kind = "📘 Livro / Compêndio"
+        kind = "📕 Livro ou manual oficial (PDF)"
         title_html = esc((src.get("title") or src.get("source", "Livro")).replace("_", " "))
-        cite_parts = [f"Página {esc(src.get('page'))}", esc(src.get("authors"))]
+        cite_parts = [f"Página {esc(src.get('page'))}", esc(src.get("source"))]
     cite = " · ".join(p for p in cite_parts if p and p.strip() not in ("()", "<i></i>"))
     return (
         f'<div class="om-source"><div class="om-source-head"><span class="om-source-id">F{idx}</span>'

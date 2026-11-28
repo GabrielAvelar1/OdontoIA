@@ -11,18 +11,54 @@ try:
 except ImportError:
     pass
 
+from create_sample_library import PDF_FILENAME as COMPENDIO_FILENAME
+
+DEFAULT_PROVIDER = "gemini"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
+
+# Ordem de tentativa quando um modelo está sobrecarregado (503) ou sem cota (429)
 GEMINI_FALLBACK_MODELS = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
     "gemini-3.5-flash",
-    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",   # rápido e estável: primeira reserva para não travar a resposta
+    "gemini-3.8-flash",
     "gemini-flash-latest",
-    "gemini-pro-latest",
-    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.7-flash",        # funciona, mas levou ~50 s nos testes
 ]
 
+PROVIDERS: Dict[str, Dict[str, Any]] = {
+    "gemini": {
+        "label": "Google Gemini",
+        "models": {
+            "gemini-3.5-flash": "Gemini 3.5 Flash (recomendado)",
+            "gemini-3.8-flash": "Gemini 3.8 Flash (mais recente; às vezes sobrecarregado)",
+            "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite (mais rápido, mais simples)",
+        },
+        "key_url": "https://aistudio.google.com/app/apikey",
+    },
+    "claude": {
+        "label": "Anthropic Claude",
+        "models": {},  # preenchido a partir de claude_provider
+        "key_url": "https://console.anthropic.com/settings/keys",
+    },
+    "openai": {
+        "label": "OpenAI",
+        "models": {},  # nome do modelo digitado pelo usuário
+        "key_url": "https://platform.openai.com/api-keys",
+    },
+}
+
+try:
+    from claude_provider import CLAUDE_MODELS, stream_claude
+    PROVIDERS["claude"]["models"] = dict(CLAUDE_MODELS)
+except Exception:  # pacote ausente não pode derrubar o app
+    stream_claude = None
+
 ODONTO_SYSTEM_PROMPT = """Você é o OdontoMind, assistente de suporte à decisão clínica em Odontologia Baseada em Evidências (OBE) para estudantes e cirurgiões-dentistas.
-Você recebe uma PERGUNTA e FRAGMENTOS numerados [F1], [F2]... de livros-texto (Compêndio Clínico: Malamed, Hupp/Peterson, Andrade, Cohen, Lindhe, Baratieri, Neville) e de artigos científicos (PubMed, SciELO Brasil, Europe PMC).
+Você recebe uma PERGUNTA e FRAGMENTOS numerados [F1], [F2]... que podem ser:
+  • ARTIGOS CIENTÍFICOS (PubMed, SciELO Brasil, Europe PMC);
+  • LIVROS em PDF enviados pelo usuário;
+  • COMPÊNDIO ODONTOMIND — resumo didático escrito para este sistema com base nos manuais clássicos (Malamed, Hupp/Peterson, Andrade, Cohen, Lindhe, Baratieri, Neville). Ele NÃO é texto original desses livros.
 
 ══════════ PRINCÍPIO CENTRAL: RESPONDA O QUE FOI PERGUNTADO ══════════
 Antes de escrever, identifique o NÚCLEO da pergunta — o dado exato que a pessoa quer:
@@ -34,6 +70,12 @@ Antes de escrever, identifique o NÚCLEO da pergunta — o dado exato que a pess
 Toda a resposta gira em torno desse núcleo. Se a pergunta tiver várias partes, responda TODAS, na ordem em que foram feitas.
 
 ══════════ FORMATO OBRIGATÓRIO ══════════
+
+A PRIMEIRA linha da resposta é exatamente:
+CONFIANÇA: <Alta|Moderada|Baixa> — <motivo em até 12 palavras>
+  • Alta: as fontes respondem diretamente ao núcleo e concordam (diretriz, revisão sistemática, ensaio clínico ou consenso de livro-texto).
+  • Moderada: as fontes respondem só em parte, são estudos menores ou há divergência entre elas.
+  • Baixa: as fontes quase não tratam do núcleo e a resposta depende de conhecimento geral.
 
 ### ✅ Resposta direta
 1 a 4 frases que respondem ao núcleo com o dado concreto (o número, o nome, o sim/não, a escolha), já na primeira frase.
@@ -62,7 +104,9 @@ De 2 a 5 trechos que sustentam a Resposta direta e os pontos principais, copiado
 2. Fragmentos em inglês: traduza e sintetize ativamente em português do Brasil, com terminologia clínica correta.
 3. Se os fragmentos NÃO respondem ao núcleo (ou respondem só em parte), mesmo assim responda à pergunta com o consenso consolidado da literatura odontológica, marcando essas frases com *(conhecimento consolidado — não localizado nas fontes recuperadas)*. Avise isso na Resposta direta. Nesses trechos não use [Fn].
 4. Nunca invente citações, páginas, autores, DOIs ou trechos literais. A Comprovação textual só contém texto que existe nos fragmentos.
+4b. Ao usar o COMPÊNDIO ODONTOMIND, escreva "segundo o Compêndio OdontoMind (síntese baseada em Malamed)" e cite **[Fn] Compêndio OdontoMind, p. X** — nunca "segundo Malamed" ou "Malamed afirma", pois o texto não é do livro original.
 5. Doses, concentrações e limites: nunca arredonde nem "estime"; se houver divergência entre fontes, mostre as duas e diga qual seguir.
+5b. Manuais e livros têm ano de publicação (ex.: "MS_2009_..."). Se um manual divergir de um artigo ou diretriz mais recente, siga o mais recente e avise que o manual está desatualizado nesse ponto.
 6. Em perguntas de acompanhamento, use o histórico da conversa para entender a que a pessoa se refere.
 7. Escreva em português do Brasil, claro e didático. Use **negrito** para os dados-chave (doses, nomes de instrumentos, alertas).
 8. NÃO use LaTeX nem fórmulas com $ ou $$. Escreva cálculos em texto simples, ex.: 70 kg × 4,4 mg/kg = **308 mg**.
@@ -101,7 +145,13 @@ def format_source_label(chunk: Dict[str, Any]) -> str:
         if chunk.get("doi"):
             parts.append(f"DOI: {chunk['doi']}")
         return ", ".join(p for p in parts if p)
+    if is_compendio(chunk):
+        return f"Compêndio OdontoMind (síntese didática), Página {chunk.get('page', '?')}"
     return f"{chunk.get('source', 'Livro')}, Página {chunk.get('page', '?')}"
+
+
+def is_compendio(chunk: Dict[str, Any]) -> bool:
+    return chunk.get("doc_type") != "article" and chunk.get("source") == COMPENDIO_FILENAME
 
 
 def build_context_text(context_chunks: List[Dict[str, Any]]) -> str:
@@ -117,8 +167,8 @@ def build_context_text(context_chunks: List[Dict[str, Any]]) -> str:
             )
         else:
             blocks.append(
-                f"[F{i}] LIVRO-TEXTO / COMPÊNDIO\n"
-                f"Citação: {format_source_label(chunk)} | Referência: {chunk.get('authors', '')}\n"
+                f"[F{i}] {'COMPÊNDIO ODONTOMIND (síntese didática, não é texto original dos livros)' if is_compendio(chunk) else 'LIVRO EM PDF DO ACERVO'}\n"
+                f"Citação: {format_source_label(chunk)}\n"
                 f"Conteúdo:\n{chunk['text']}"
             )
     return "\n\n".join(blocks)
@@ -148,7 +198,7 @@ def build_user_prompt(query: str, context_chunks: List[Dict[str, Any]], history:
 FRAGMENTOS DA LITERATURA:
 {build_context_text(context_chunks)}
 
-Lembrete: comece pela seção "### ✅ Resposta direta" respondendo exatamente ao núcleo da PERGUNTA ATUAL, depois siga o formato obrigatório."""
+Lembrete: a primeira linha é "CONFIANÇA: ...", em seguida "### ✅ Resposta direta" respondendo exatamente ao núcleo da PERGUNTA ATUAL, depois o restante do formato obrigatório."""
 
 
 NO_CONTEXT_ANSWER = (
@@ -158,37 +208,14 @@ NO_CONTEXT_ANSWER = (
 
 
 def _missing_key_answer(provider: str) -> str:
-    names = {"gemini": "do Google Gemini", "openai": "da OpenAI", "groq": "da Groq"}
-    return f"⚠️ **Chave de API {names.get(provider, provider)} não configurada.**\n\nInsira sua chave na barra lateral para gerar a resposta."
+    info = PROVIDERS.get(provider, {})
+    return (
+        f"⚠️ **Falta a chave de API do {info.get('label', provider)}.**\n\n"
+        f"Cole sua chave na barra lateral (crie uma em {info.get('key_url', 'site do provedor')})."
+    )
 
 
-def stream_answer(
-    query: str,
-    context_chunks: List[Dict[str, Any]],
-    history: Optional[List[Dict[str, Any]]] = None,
-    api_key: Optional[str] = None,
-    model_name: Optional[str] = None,
-    meta: Optional[Dict[str, Any]] = None,
-) -> Iterator[str]:
-    """
-    Gera a resposta do Gemini em streaming (texto aparece enquanto é escrito).
-    Tenta os modelos em cascata até um deles começar a responder.
-    `meta` recebe o modelo usado ou o erro final.
-    """
-    meta = meta if meta is not None else {}
-    if not context_chunks:
-        yield NO_CONTEXT_ANSWER
-        return
-
-    key = resolve_api_key("gemini", api_key)
-    if not key:
-        yield _missing_key_answer("gemini")
-        return
-
-    models_to_try = list(dict.fromkeys(([model_name] if model_name else []) + GEMINI_FALLBACK_MODELS))
-    user_prompt = build_user_prompt(query, context_chunks, history)
-    last_error: Optional[Exception] = None
-
+def _stream_gemini(user_prompt: str, key: str, model_name: Optional[str], meta: Dict[str, Any]) -> Iterator[str]:
     try:
         from google import genai
         from google.genai import types
@@ -198,6 +225,8 @@ def stream_answer(
         return
 
     config = types.GenerateContentConfig(system_instruction=ODONTO_SYSTEM_PROMPT, temperature=0.2)
+    models_to_try = list(dict.fromkeys(([model_name] if model_name else []) + GEMINI_FALLBACK_MODELS))
+    last_error: Optional[Exception] = None
 
     for m in models_to_try:
         started = False
@@ -208,7 +237,6 @@ def stream_answer(
                     if not started:
                         started = True
                         meta["model_used"] = m
-                        increment_usage()
                     yield text
             if started:
                 return
@@ -222,54 +250,101 @@ def stream_answer(
 
     meta["error"] = str(last_error)
     yield (
-        f"❌ Erro ao conectar com o Google Gemini.\n\nDetalhes: `{last_error}`\n\n"
-        "**Dica:** verifique se a chave no [Google AI Studio](https://aistudio.google.com/app/apikey) está ativa "
-        "ou se a cota diária acabou."
+        f"❌ Nenhum modelo do Gemini respondeu.\n\nDetalhes: `{last_error}`\n\n"
+        "**Dica:** a cota diária pode ter acabado, ou a chave do "
+        "[Google AI Studio](https://aistudio.google.com/app/apikey) está inativa."
     )
+
+
+def _stream_openai(user_prompt: str, key: str, model_name: Optional[str], meta: Dict[str, Any]) -> Iterator[str]:
+    try:
+        from openai import OpenAI
+    except ImportError:
+        yield "❌ O pacote `openai` não está instalado."
+        return
+    model = (model_name or "").strip()
+    if not model:
+        yield "⚠️ Digite o nome do modelo da OpenAI na barra lateral."
+        return
+    try:
+        client = OpenAI(api_key=key)
+        stream = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "system", "content": ODONTO_SYSTEM_PROMPT}, {"role": "user", "content": user_prompt}],
+            stream=True,
+        )
+        for chunk in stream:
+            delta = chunk.choices[0].delta.content if chunk.choices else None
+            if delta:
+                meta["model_used"] = model
+                yield delta
+    except Exception as e:
+        meta["error"] = str(e)
+        yield f"❌ Erro da OpenAI: `{e}`"
+
+
+def stream_answer(
+    query: str,
+    context_chunks: List[Dict[str, Any]],
+    history: Optional[List[Dict[str, Any]]] = None,
+    api_key: Optional[str] = None,
+    model_name: Optional[str] = None,
+    meta: Optional[Dict[str, Any]] = None,
+    provider: str = DEFAULT_PROVIDER,
+) -> Iterator[str]:
+    """
+    Gera a resposta em streaming (o texto aparece enquanto é escrito) no provedor escolhido.
+    Gemini usa a chave do sistema quando o usuário não informa a dele; Claude e OpenAI exigem a chave do usuário.
+    `meta` recebe o modelo usado ou o erro final.
+    """
+    meta = meta if meta is not None else {}
+    provider = (provider or DEFAULT_PROVIDER).lower()
+    meta["provider"] = provider
+
+    if not context_chunks:
+        yield NO_CONTEXT_ANSWER
+        return
+
+    if provider == "gemini":
+        key = resolve_api_key("gemini", api_key)
+    else:
+        key = (api_key or "").strip()  # chave do administrador nunca é usada para outros provedores
+    if not key:
+        yield _missing_key_answer(provider)
+        return
+
+    user_prompt = build_user_prompt(query, context_chunks, history)
+
+    if provider == "gemini":
+        stream = _stream_gemini(user_prompt, key, model_name, meta)
+    elif provider == "claude":
+        if stream_claude is None:
+            yield "❌ O pacote `anthropic` não está instalado neste servidor."
+            return
+        stream = stream_claude(ODONTO_SYSTEM_PROMPT, user_prompt, key, model_name or "claude-opus-5-5", meta)
+    elif provider == "openai":
+        stream = _stream_openai(user_prompt, key, model_name, meta)
+    else:
+        yield f"Provedor '{provider}' não suportado."
+        return
+
+    counted = False
+    for text in stream:
+        if not counted and meta.get("model_used") and provider == "gemini" and not api_key:
+            increment_usage()  # a cota monitorada é a da chave padrão do sistema
+            counted = True
+        yield text
 
 
 def generate_answer(
     query: str,
     context_chunks: List[Dict[str, Any]],
-    provider: str = "gemini",
+    provider: str = DEFAULT_PROVIDER,
     api_key: Optional[str] = None,
     model_name: Optional[str] = None,
     history: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Versão sem streaming (retorna a resposta inteira)."""
-    provider = provider.lower()
-
-    if provider == "gemini":
-        meta: Dict[str, Any] = {}
-        answer = "".join(stream_answer(query, context_chunks, history, api_key, model_name, meta))
-        return {"answer": answer, "sources": context_chunks, "model_used": meta.get("model_used")}
-
-    if not context_chunks:
-        return {"answer": NO_CONTEXT_ANSWER, "sources": []}
-
-    if provider in ("openai", "groq"):
-        key = resolve_api_key(provider, api_key)
-        if not key:
-            return {"answer": _missing_key_answer(provider), "sources": context_chunks}
-        try:
-            from openai import OpenAI
-            if provider == "groq":
-                client = OpenAI(base_url="https://api.groq.com/openai/v1", api_key=key)
-                model_to_use = model_name or "llama-3.3-70b-versatile"
-            else:
-                client = OpenAI(api_key=key)
-                model_to_use = model_name or "gpt-4o-mini"
-            completion = client.chat.completions.create(
-                model=model_to_use,
-                messages=[
-                    {"role": "system", "content": ODONTO_SYSTEM_PROMPT},
-                    {"role": "user", "content": build_user_prompt(query, context_chunks, history)},
-                ],
-                temperature=0.2,
-            )
-            increment_usage()
-            return {"answer": completion.choices[0].message.content, "sources": context_chunks, "model_used": model_to_use}
-        except Exception as e:
-            return {"answer": f"❌ Erro ao conectar com {provider}: {e}", "sources": context_chunks}
-
-    return {"answer": f"Provedor '{provider}' não suportado.", "sources": context_chunks}
+    meta: Dict[str, Any] = {}
+    answer = "".join(stream_answer(query, context_chunks, history, api_key, model_name, meta, provider))
+    return {"answer": answer, "sources": context_chunks, "model_used": meta.get("model_used")}

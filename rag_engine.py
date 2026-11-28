@@ -104,21 +104,20 @@ class OdontoRAG:
             except Exception as e:
                 print(f"Aviso ao gerar compêndio padrão: {e}")
 
-        # Verifica se o Compêndio de 10 páginas já está indexado no ChromaDB
+        # Indexa todo PDF de documents/ que ainda não está no banco (Compêndio, manuais do MS, livros enviados)
         try:
-            existing = self.collection.get(where={"source": PDF_FILENAME}, limit=1)
-            has_compendio = bool(existing and existing.get("ids"))
+            indexed_sources = {
+                m.get("source") for m in self.collection.get(include=["metadatas"]).get("metadatas", []) if m
+            }
         except Exception:
-            has_compendio = False
+            indexed_sources = set()
 
-        if not has_compendio or self.collection.count() < 10:
-            for fname in os.listdir(DOCUMENTS_PATH):
-                if fname.lower().endswith(".pdf"):
-                    fpath = os.path.join(DOCUMENTS_PATH, fname)
-                    try:
-                        self.add_pdf(fpath)
-                    except Exception as e:
-                        print(f"Erro ao indexar PDF {fname}: {e}")
+        for fname in sorted(os.listdir(DOCUMENTS_PATH)):
+            if fname.lower().endswith(".pdf") and fname not in indexed_sources:
+                try:
+                    self.add_pdf(os.path.join(DOCUMENTS_PATH, fname))
+                except Exception as e:
+                    print(f"Erro ao indexar PDF {fname}: {e}")
 
     def extract_text_from_pdf(self, pdf_path: str) -> List[Dict[str, Any]]:
         """
@@ -180,7 +179,7 @@ class OdontoRAG:
                     "doc_type": "pdf",
                     "chunk_id": chunk_id,
                     "title": filename.replace("_", " ").replace(".pdf", ""),
-                    "authors": "Compêndio Clínico (Malamed, Hupp/Peterson, Andrade, Cohen, Lindhe, Baratieri, Neville)" if filename == PDF_FILENAME else "Bibliografia Local",
+                    "authors": "Compêndio OdontoMind — síntese didática baseada em Malamed, Hupp/Peterson, Andrade, Cohen, Lindhe, Baratieri e Neville" if filename == PDF_FILENAME else "Livro em PDF do acervo",
                     "journal": "Literatura Odontológica de Referência",
                     "year": "2026",
                     "doi": "",

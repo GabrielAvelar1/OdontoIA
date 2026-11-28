@@ -2,7 +2,7 @@ import os
 import streamlit as st
 from dotenv import load_dotenv
 from rag_engine import OdontoRAG, DOCUMENTS_PATH
-from llm_service import stream_answer, resolve_api_key
+from llm_service import stream_answer, resolve_api_key, PROVIDERS, DEFAULT_GEMINI_MODEL
 from academic_search_service import AcademicSearchService
 from usage_tracker import get_today_usage
 import ui
@@ -41,28 +41,56 @@ if "search_results" not in st.session_state:
 # BARRA LATERAL (SIDEBAR — MONITOR DE COTA & CONFIGURAÇÕES)
 # ==============================================================================
 with st.sidebar:
-    st.markdown("### Configurações")
-    st.caption("Chave de API, cota de uso e acervo")
-    st.divider()
+    st.markdown("### 🤖 Inteligência artificial")
 
-    # Status da Chave Oficial
-    has_system_key = bool(resolve_api_key("gemini"))
-    if has_system_key:
-        st.success("🟢 Chave padrão do sistema ativa")
+    provider = st.radio(
+        "Provedor",
+        options=list(PROVIDERS),
+        format_func=lambda p: {
+            "gemini": "Google Gemini — padrão (gratuito)",
+            "claude": "Anthropic Claude — sua chave",
+            "openai": "OpenAI — sua chave",
+        }[p],
+        help="O Gemini usa a chave do sistema. Para Claude ou OpenAI, cole a sua própria chave abaixo.",
+    )
+    provider_info = PROVIDERS[provider]
+
+    if provider == "openai":
+        model_choice = st.text_input("Modelo", value="", placeholder="nome do modelo, ex.: o da sua conta OpenAI")
     else:
-        st.warning("⚠️ Nenhuma chave padrão detectada")
+        model_options = list(provider_info["models"])
+        default_model = DEFAULT_GEMINI_MODEL if provider == "gemini" else model_options[0]
+        model_choice = st.selectbox(
+            "Modelo",
+            options=model_options,
+            index=model_options.index(default_model),
+            format_func=lambda m: provider_info["models"][m],
+        )
 
-    # Substituição por chave pessoal opcional
-    custom_key_input = st.text_input(
-        "Substituir por chave pessoal (opcional):",
+    user_key_input = st.text_input(
+        "Sua chave de API" + (" (opcional)" if provider == "gemini" else ""),
         value="",
         type="password",
         placeholder="Cole sua chave aqui...",
-        help="Deixe em branco para usar a chave padrão do sistema."
+        key=f"user_key_{provider}",
+        help=f"A chave fica só nesta sessão do navegador e não é salva. Crie uma em {provider_info['key_url']}",
     )
-    active_key = custom_key_input if custom_key_input.strip() else None
-    if active_key:
-        st.caption("🔑 Utilizando sua chave personalizada para esta sessão.")
+    user_key = user_key_input.strip() or None
+
+    if provider == "gemini":
+        if user_key:
+            st.caption("🔑 Usando a sua chave do Gemini nesta sessão.")
+        elif resolve_api_key("gemini"):
+            st.caption("🟢 Usando a chave padrão do sistema.")
+        else:
+            st.warning("Nenhuma chave padrão configurada. Cole a sua acima.")
+    elif not user_key:
+        st.info(f"Cole sua chave da {provider_info['label']} para usar este provedor.")
+    else:
+        st.caption(f"🔑 Usando a sua chave da {provider_info['label']} nesta sessão.")
+
+    # O planejador de busca sempre usa Gemini: só repassa a chave do usuário se ela for do Gemini
+    active_key = user_key if provider == "gemini" else None
 
     st.divider()
 
@@ -74,7 +102,7 @@ with st.sidebar:
     remaining = max(0, daily_limit - used_today)
     progress_val = min(1.0, used_today / daily_limit)
 
-    st.subheader("📈 Limite de Uso da IA")
+    st.subheader("📈 Uso da chave padrão hoje")
     st.progress(progress_val)
     st.caption(f"**Consultas realizadas hoje:** `{used_today}` / `{daily_limit}`")
     st.caption(f"**Restantes hoje:** `{remaining}` consultas")
@@ -129,22 +157,6 @@ nav_chat, nav_coletor, nav_livros = st.tabs([
     "📂 Livros em PDF"
 ])
 
-QUICK_PROMPTS = [
-    ("🦷 Exodontia de posteriores", "Passo a passo, alavancas e fórceps",
-     "Qual o passo a passo de uma extração de dentes posteriores, incluindo anestesia, sindesmotomia, alavancas, escolha dos fórceps e sutura?"),
-    ("💉 Dose máxima de lidocaína", "Cálculo em mg/kg e nº de tubetes",
-     "Qual a dose máxima de lidocaína 2% com epinefrina 1:100.000 para um adulto de 70 kg e quantos tubetes isso representa?"),
-    ("🔬 Tratamento endodôntico", "Irrigação, odontometria e obturação",
-     "Qual o passo a passo do tratamento endodôntico, incluindo soluções irrigadoras, odontometria e remoção de smear layer?"),
-    ("❤️ Profilaxia de endocardite", "Quem tem indicação e posologia",
-     "Quais pacientes têm indicação de profilaxia antibiótica para endocardite infecciosa em procedimentos odontológicos e qual a posologia, inclusive para alérgicos à penicilina?"),
-    ("🤰 Atendimento a gestantes", "Trimestre, anestésico e fármacos seguros",
-     "Qual o melhor trimestre para atender gestantes, qual anestésico local usar e quais medicamentos são seguros ou contraindicados?"),
-    ("🪥 Curetas de Gracey", "Qual cureta para cada face",
-     "Qual cureta de Gracey usar em cada região e face dentária durante a raspagem periodontal?"),
-]
-
-
 def history_for_llm():
     """Mensagens anteriores (sem a pergunta atual) para perguntas de acompanhamento."""
     return [{"role": m["role"], "content": m["content"]} for m in st.session_state.messages[:-1]]
@@ -157,7 +169,7 @@ def meta_items(msg):
     if msg.get("intent"):
         items.append(msg["intent"])
     if msg.get("model_used"):
-        items.append(msg["model_used"])
+        items.append(f"IA: {msg['model_used']}")
     if msg.get("keywords"):
         items.append(f"Descritores: {msg['keywords']}")
     return items
@@ -178,12 +190,7 @@ with nav_chat:
                  "Só meu acervo: usa apenas o Compêndio, livros em PDF e artigos que você salvou.",
         ) or "live"
     with col_settings:
-        with st.popover("⚙️ Modelo e bases", use_container_width=True):
-            model_choice = st.radio(
-                "Modelo de IA",
-                options=["gemini-3.5-flash-lite", "gemini-3.8-flash"],
-                format_func=lambda v: "⚡ Gemini 3.5 Flash-Lite (rápido)" if v == "gemini-3.5-flash-lite" else "🧠 Gemini 3.8 Flash (mais profundo)",
-            )
+        with st.popover("⚙️ Bases científicas", use_container_width=True):
             repo_choice = st.radio(
                 "Bases científicas (modo ao vivo)",
                 options=["all", "scielo", "pubmed", "europe_pmc"],
@@ -195,23 +202,10 @@ with nav_chat:
                 }[v],
                 disabled=mode_option != "live",
             )
-
-    quick_prompt = None
+            st.caption(f"IA ativa: **{provider_info['label']}** · `{model_choice or '—'}` (troque na barra lateral)")
 
     if not st.session_state.messages:
         ui.render_hero()
-        st.markdown('<div class="om-section-label">Comece por um exemplo</div>', unsafe_allow_html=True)
-        with st.container(key="quick_prompts"):
-            cols = st.columns(2)
-            for i, (title, desc, prompt) in enumerate(QUICK_PROMPTS):
-                with cols[i % 2]:
-                    if st.button(f"**{title}**  \n{desc}", key=f"qp_{i}", use_container_width=True):
-                        # Guarda a pergunta e recarrega para a tela de boas-vindas sumir
-                        st.session_state.pending_prompt = prompt
-                        st.rerun()
-
-    if st.session_state.get("pending_prompt"):
-        quick_prompt = st.session_state.pop("pending_prompt")
 
     # HISTÓRICO
     for i, msg in enumerate(st.session_state.messages):
@@ -220,13 +214,11 @@ with nav_chat:
                 with st.container(key=f"umsg_{i}"):
                     st.markdown(msg["content"])
             else:
-                ui.render_answer(msg["content"], key=f"h{i}")
+                ui.render_answer(msg["content"], key=f"h{i}", sources=msg.get("sources", []))
                 ui.render_meta(meta_items(msg))
                 ui.render_sources(msg.get("sources", []))
 
     user_query = chat_query
-    if quick_prompt:
-        user_query = quick_prompt
 
     if user_query:
         st.session_state.messages.append({"role": "user", "content": user_query})
@@ -274,9 +266,10 @@ with nav_chat:
                     query=question_for_llm,
                     context_chunks=sources_found,
                     history=history,
-                    api_key=active_key,
+                    api_key=user_key,
                     model_name=model_choice,
                     meta=meta,
+                    provider=provider,
                 ))
             placeholder.empty()
 
@@ -289,7 +282,7 @@ with nav_chat:
                 "mode": mode_label,
                 "model_used": meta.get("model_used"),
             }
-            ui.render_answer(new_msg["content"], key=f"h{len(st.session_state.messages)}")
+            ui.render_answer(new_msg["content"], key=f"h{len(st.session_state.messages)}", sources=sources_found)
             ui.render_meta(meta_items(new_msg))
             ui.render_sources(sources_found)
             st.session_state.messages.append(new_msg)
