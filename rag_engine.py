@@ -83,6 +83,20 @@ class OdontoRAG:
             except Exception:
                 pass
 
+        # Remove do banco trechos de PDFs que não existem mais na pasta documents/
+        try:
+            all_meta = self.collection.get(include=["metadatas"])
+            orphan_sources = {
+                m.get("source") for m in all_meta.get("metadatas", [])
+                if m and m.get("doc_type") != "article" and m.get("source")
+                and str(m["source"]).lower().endswith(".pdf")
+                and not os.path.exists(os.path.join(DOCUMENTS_PATH, m["source"]))
+            }
+            for src in orphan_sources:
+                self.collection.delete(where={"source": src})
+        except Exception as e:
+            print(f"Aviso ao limpar trechos órfãos: {e}")
+
         # Gera o Compêndio Padrão-Ouro atualizado se ainda não existir
         if not os.path.exists(compendio_path):
             try:

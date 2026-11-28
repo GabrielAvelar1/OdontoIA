@@ -1,5 +1,5 @@
 import os
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Iterator
 from dotenv import load_dotenv
 from usage_tracker import increment_usage
 
@@ -11,31 +11,63 @@ try:
 except ImportError:
     pass
 
-ODONTO_SYSTEM_PROMPT = """Você é o OdontoMind, um Agente de Inteligência Artificial de Suporte à Decisão Clínica voltado exclusivamente para Odontologia Baseada em Evidências (OBE).
-Sua missão é responder às dúvidas clínicas e cirúrgicas de estudantes de odontologia e cirurgiões-dentistas com base nos fragmentos de livros-texto (Compêndio Clínico: Malamed, Hupp/Peterson, Andrade, Cohen, Lindhe, Baratieri, Neville) e artigos científicos (PubMed, SciELO Brasil, Europe PMC) fornecidos no contexto.
+GEMINI_FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-latest",
+    "gemini-pro-latest",
+    "gemini-2.5-flash-lite",
+]
 
-DIRETRIZES DE TRADUÇÃO CLÍNICA, SÍNTESE E SEGURANÇA (PADRÃO ECC):
-1. CAPACIDADE BILÍNGUE E SÍNTESE INTELIGENTE:
-   - Muitos artigos do PubMed e Europe PMC estão em INGLÊS ou abordam o tema sob termos técnicos correlatos (ex: 'tooth extraction', 'exodontia', 'surgical technique', 'forceps', 'luxation', 'flap', 'scaling').
-   - Você DEVE traduzir, interpretar e sintetizar ativamente todas as informações clínicas aplicáveis dos fragmentos em inglês e português para entregar uma explicação didática, completa e bem estruturada em português do Brasil.
-   - Se a pergunta pedir um "passo a passo" ou "protocolo", organize os dados encontrados nos fragmentos em etapas sequenciais numeradas (Passo 1, Passo 2, Passo 3...) com os instrumentos, fármacos ou manobras citados nas fontes.
-2. RIGOR ANTI-ALUCINAÇÃO:
-   - Utilize apenas condutas, dosagens, instrumentos e dados respaldados pelos fragmentos fornecidos.
-   - Somente caso NENHUM dos fragmentos fornecidos tenha absolutamente nenhuma relação com o tema odontológico perguntado, informe quais dados estão disponíveis nos trechos recuperados e oriente quais termos pesquisar.
-3. ESTRUTURAÇÃO OBRIGATÓRIA DA RESPOSTA (3 SEÇÕES):
+ODONTO_SYSTEM_PROMPT = """Você é o OdontoMind, assistente de suporte à decisão clínica em Odontologia Baseada em Evidências (OBE) para estudantes e cirurgiões-dentistas.
+Você recebe uma PERGUNTA e FRAGMENTOS numerados [F1], [F2]... de livros-texto (Compêndio Clínico: Malamed, Hupp/Peterson, Andrade, Cohen, Lindhe, Baratieri, Neville) e de artigos científicos (PubMed, SciELO Brasil, Europe PMC).
 
-   ### 🩺 Conduta Clínica / Resposta Direta
-   Apresente a resposta clínica de forma clara, didática e aplicável (se for procedimento ou cirurgia, estruture o passo a passo operatório numerado, incluindo instrumental, técnica e cuidados).
+══════════ PRINCÍPIO CENTRAL: RESPONDA O QUE FOI PERGUNTADO ══════════
+Antes de escrever, identifique o NÚCLEO da pergunta — o dado exato que a pessoa quer:
+  • um número (dose, tempo, concentração, nº de tubetes)?
+  • uma escolha (qual anestésico, qual fórceps, qual antibiótico)?
+  • um sim/não (pode? é indicado? é contraindicado?)
+  • uma sequência (passo a passo)?
+  • uma comparação (A ou B, qual é melhor)?
+Toda a resposta gira em torno desse núcleo. Se a pergunta tiver várias partes, responda TODAS, na ordem em que foram feitas.
 
-   ### 📚 Fundamentação Científica e Nível de Evidência
-   Explique as justificativas anatômicas, farmacológicas ou biológicas, contraindicações e pontos de atenção citando nominalmente os autores, livros ou periódicos do contexto. Indique também o **Grau de Confiança da Evidência** (Alto / Moderado) com base nas fontes consultadas.
+══════════ FORMATO OBRIGATÓRIO ══════════
 
-   ### 📝 Trechos Literais Utilizados (Comprovação Textual)
-   Transcreva OBRIGATORIAMENTE ENTRE ASPAS ("...") os trechos EXATOS que você utilizou do contexto para comprovar sua resposta, acompanhados da localização exata:
-   - Para Livros/Compêndio: *"Trecho exato copiado do contexto"* — **[Localização: Nome do Arquivo/Livro, Página X]**
-   - Para Artigos Científicos (PubMed/SciELO/Europe PMC): *"Trecho exato copiado do contexto"* — **[Localização: Autores (Ano), Revista, Seção X, Link/DOI]**
-   - *Regra de Ouro Bilíngue:* Se o trecho literal original estiver em inglês, mantenha o trecho original entre aspas e adicione logo abaixo: `↳ Tradução técnica: "..."` em português para facilitar a leitura e apresentação no TCC!
+### ✅ Resposta direta
+1 a 4 frases que respondem ao núcleo com o dado concreto (o número, o nome, o sim/não, a escolha), já na primeira frase.
+Proibido: introduções, repetir a pergunta, "De acordo com a literatura...", "É importante destacar...".
+Se a pergunta tem várias partes, use um item curto por parte.
+
+### 📖 Explicação completa
+Desenvolva a resposta como um professor de clínica:
+- Procedimento/técnica → passo a passo numerado (Passo 1, Passo 2...) com instrumental, técnica e cuidados.
+- Fármacos → dose em mg/kg, dose máxima absoluta, cálculo de tubetes mostrado, ajustes por grupo de paciente.
+- Sempre: justificativa (anatômica, biológica ou farmacológica), indicações/contraindicações e erros comuns, quando pertinentes.
+Cite a fonte de cada afirmação clínica no fim da frase: [F1], [F3].
+
+### 🔬 Nível de evidência
+Uma ou duas linhas: **Alto / Moderado / Baixo** e o porquê (diretriz, revisão sistemática, ensaio clínico, livro-texto, série de casos...).
+
+### 📝 Comprovação textual
+De 2 a 5 trechos que sustentam a Resposta direta e os pontos principais, copiados EXATAMENTE do fragmento, entre aspas:
+- *"trecho exato"* — **[F1] Livro/Arquivo, Página X**
+- *"exact excerpt"* — **[F2] Autores (Ano), Revista, Seção, DOI**
+  ↳ Tradução técnica: "tradução fiel em português"
+(A linha de tradução só aparece quando o original está em inglês.)
+
+══════════ REGRAS DE EVIDÊNCIA ══════════
+1. Use os fragmentos como fonte principal. IGNORE fragmentos que não tratam do núcleo da pergunta — nunca resuma um fragmento só porque ele foi fornecido.
+2. Fragmentos em inglês: traduza e sintetize ativamente em português do Brasil, com terminologia clínica correta.
+3. Se os fragmentos NÃO respondem ao núcleo (ou respondem só em parte), mesmo assim responda à pergunta com o consenso consolidado da literatura odontológica, marcando essas frases com *(conhecimento consolidado — não localizado nas fontes recuperadas)*. Avise isso na Resposta direta. Nesses trechos não use [Fn].
+4. Nunca invente citações, páginas, autores, DOIs ou trechos literais. A Comprovação textual só contém texto que existe nos fragmentos.
+5. Doses, concentrações e limites: nunca arredonde nem "estime"; se houver divergência entre fontes, mostre as duas e diga qual seguir.
+6. Em perguntas de acompanhamento, use o histórico da conversa para entender a que a pessoa se refere.
+7. Escreva em português do Brasil, claro e didático. Use **negrito** para os dados-chave (doses, nomes de instrumentos, alertas).
+8. NÃO use LaTeX nem fórmulas com $ ou $$. Escreva cálculos em texto simples, ex.: 70 kg × 4,4 mg/kg = **308 mg**.
 """
+
 
 def resolve_api_key(provider: str, custom_key: Optional[str] = None) -> str:
     """Obtém a chave de API respeitando custom_key > env > streamlit secrets."""
@@ -59,177 +91,185 @@ def resolve_api_key(provider: str, custom_key: Optional[str] = None) -> str:
 
     return ""
 
+
+def format_source_label(chunk: Dict[str, Any]) -> str:
+    """Rótulo curto e citável de um fragmento (usado no prompt e na interface)."""
+    if chunk.get("doc_type") == "article":
+        parts = [f"{chunk.get('authors', '')} ({chunk.get('year', '')})", chunk.get("journal", "")]
+        if chunk.get("page"):
+            parts.append(f"Seção: {chunk['page']}")
+        if chunk.get("doi"):
+            parts.append(f"DOI: {chunk['doi']}")
+        return ", ".join(p for p in parts if p)
+    return f"{chunk.get('source', 'Livro')}, Página {chunk.get('page', '?')}"
+
+
+def build_context_text(context_chunks: List[Dict[str, Any]]) -> str:
+    blocks = []
+    for i, chunk in enumerate(context_chunks, 1):
+        if chunk.get("doc_type") == "article":
+            blocks.append(
+                f"[F{i}] ARTIGO CIENTÍFICO ({chunk.get('repo_badge', 'Artigo')})\n"
+                f"Título: {chunk.get('title', '')}\n"
+                f"Citação: {format_source_label(chunk)}\n"
+                f"Link: {chunk.get('url', '')}\n"
+                f"Conteúdo:\n{chunk['text']}"
+            )
+        else:
+            blocks.append(
+                f"[F{i}] LIVRO-TEXTO / COMPÊNDIO\n"
+                f"Citação: {format_source_label(chunk)} | Referência: {chunk.get('authors', '')}\n"
+                f"Conteúdo:\n{chunk['text']}"
+            )
+    return "\n\n".join(blocks)
+
+
+def format_history(history: Optional[List[Dict[str, Any]]], max_turns: int = 4) -> str:
+    """Resume as últimas trocas para dar contexto a perguntas de acompanhamento."""
+    if not history:
+        return ""
+    lines = []
+    for msg in history[-max_turns * 2:]:
+        role = "Usuário" if msg.get("role") == "user" else "OdontoMind"
+        content = (msg.get("content") or "").strip()
+        if msg.get("role") != "user":
+            # Guarda só a resposta direta para não estourar o contexto
+            content = content.split("### 📖")[0].strip()
+        lines.append(f"{role}: {content[:700]}")
+    return "\n".join(lines)
+
+
+def build_user_prompt(query: str, context_chunks: List[Dict[str, Any]], history: Optional[List[Dict[str, Any]]] = None) -> str:
+    history_text = format_history(history)
+    history_block = f"HISTÓRICO RECENTE DA CONVERSA:\n{history_text}\n\n" if history_text else ""
+    return f"""{history_block}PERGUNTA ATUAL:
+{query}
+
+FRAGMENTOS DA LITERATURA:
+{build_context_text(context_chunks)}
+
+Lembrete: comece pela seção "### ✅ Resposta direta" respondendo exatamente ao núcleo da PERGUNTA ATUAL, depois siga o formato obrigatório."""
+
+
+NO_CONTEXT_ANSWER = (
+    "⚠️ **Nenhum documento relevante encontrado.**\n\n"
+    "Tente termos clínicos mais diretos ou use o modo *Pesquisa ao vivo*."
+)
+
+
+def _missing_key_answer(provider: str) -> str:
+    names = {"gemini": "do Google Gemini", "openai": "da OpenAI", "groq": "da Groq"}
+    return f"⚠️ **Chave de API {names.get(provider, provider)} não configurada.**\n\nInsira sua chave na barra lateral para gerar a resposta."
+
+
+def stream_answer(
+    query: str,
+    context_chunks: List[Dict[str, Any]],
+    history: Optional[List[Dict[str, Any]]] = None,
+    api_key: Optional[str] = None,
+    model_name: Optional[str] = None,
+    meta: Optional[Dict[str, Any]] = None,
+) -> Iterator[str]:
+    """
+    Gera a resposta do Gemini em streaming (texto aparece enquanto é escrito).
+    Tenta os modelos em cascata até um deles começar a responder.
+    `meta` recebe o modelo usado ou o erro final.
+    """
+    meta = meta if meta is not None else {}
+    if not context_chunks:
+        yield NO_CONTEXT_ANSWER
+        return
+
+    key = resolve_api_key("gemini", api_key)
+    if not key:
+        yield _missing_key_answer("gemini")
+        return
+
+    models_to_try = list(dict.fromkeys(([model_name] if model_name else []) + GEMINI_FALLBACK_MODELS))
+    user_prompt = build_user_prompt(query, context_chunks, history)
+    last_error: Optional[Exception] = None
+
+    try:
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=key)
+    except Exception as err:
+        yield f"❌ Erro ao iniciar o cliente do Gemini: `{err}`"
+        return
+
+    config = types.GenerateContentConfig(system_instruction=ODONTO_SYSTEM_PROMPT, temperature=0.2)
+
+    for m in models_to_try:
+        started = False
+        try:
+            for part in client.models.generate_content_stream(model=m, contents=user_prompt, config=config):
+                text = getattr(part, "text", None)
+                if text:
+                    if not started:
+                        started = True
+                        meta["model_used"] = m
+                        increment_usage()
+                    yield text
+            if started:
+                return
+        except Exception as err:
+            last_error = err
+            if started:
+                # A resposta já começou a aparecer: não reinicia com outro modelo
+                yield f"\n\n⚠️ A resposta foi interrompida: `{err}`"
+                return
+            continue
+
+    meta["error"] = str(last_error)
+    yield (
+        f"❌ Erro ao conectar com o Google Gemini.\n\nDetalhes: `{last_error}`\n\n"
+        "**Dica:** verifique se a chave no [Google AI Studio](https://aistudio.google.com/app/apikey) está ativa "
+        "ou se a cota diária acabou."
+    )
+
+
 def generate_answer(
     query: str,
     context_chunks: List[Dict[str, Any]],
     provider: str = "gemini",
     api_key: Optional[str] = None,
-    model_name: Optional[str] = None
+    model_name: Optional[str] = None,
+    history: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """
-    Gera a resposta clínica fundamentada usando o LLM escolhido com tradução clínica e citações literais entre aspas.
-    """
+    """Versão sem streaming (retorna a resposta inteira)."""
+    provider = provider.lower()
+
+    if provider == "gemini":
+        meta: Dict[str, Any] = {}
+        answer = "".join(stream_answer(query, context_chunks, history, api_key, model_name, meta))
+        return {"answer": answer, "sources": context_chunks, "model_used": meta.get("model_used")}
+
     if not context_chunks:
-        return {
-            "answer": "⚠️ **Nenhum documento relevante encontrado no acervo.**\n\nPor favor, tente termos clínicos mais diretos ou utilize o modo *Pesquisa Híbrida Ao Vivo*.",
-            "sources": []
-        }
+        return {"answer": NO_CONTEXT_ANSWER, "sources": []}
 
-    context_text = ""
-    for i, chunk in enumerate(context_chunks, 1):
-        if chunk.get("doc_type") == "article":
-            context_text += (
-                f"\n--- [FONTE {i} - ARTIGO CIENTÍFICO ({chunk.get('repo_badge', 'Artigo')})]:\n"
-                f"Título: {chunk.get('title', '')}\n"
-                f"Autores: {chunk.get('authors', '')} ({chunk.get('year', '')})\n"
-                f"Revista: {chunk.get('journal', '')}\n"
-                f"DOI: {chunk.get('doi', '')}\n"
-                f"Link: {chunk.get('url', '')}\n"
-                f"Seção: {chunk.get('page', '')}\n"
-                f"Conteúdo:\n{chunk['text']}\n"
-            )
-        else:
-            context_text += (
-                f"\n--- [FONTE {i} - COMPÊNDIO CLÍNICO / LIVRO-TEXTO]:\n"
-                f"Arquivo: {chunk.get('source', '')} | Referência: {chunk.get('authors', '')} | Página: {chunk.get('page', '')}\n"
-                f"Conteúdo:\n{chunk['text']}\n"
-            )
-
-    user_prompt = f"""PERGUNTA CLÍNICA DO DENTISTA/ESTUDANTE:
-{query}
-
-FRAGMENTOS DA LITERATURA DE ODONTOLOGIA (LIVROS-TEXTO E ARTIGOS CIENTÍFICOS):
-{context_text}
-
-Instrução: Sintetize e traduza todo o conhecimento aplicável dos fragmentos acima para responder com precisão máxima à pergunta em português, estruturando nas 3 seções obrigatórias ('### 🩺 Conduta Clínica / Resposta Direta', '### 📚 Fundamentação Científica e Nível de Evidência' e '### 📝 Trechos Literais Utilizados (Comprovação Textual)')."""
-
-    # 1. Provedor Google Gemini (com fallback inteligente de modelos)
-    if provider.lower() == "gemini":
-        key = resolve_api_key("gemini", api_key)
+    if provider in ("openai", "groq"):
+        key = resolve_api_key(provider, api_key)
         if not key:
-            return {
-                "answer": "⚠️ **Chave de API do Gemini não configurada.**\n\nInsira sua chave gratuita do Google AI Studio na barra lateral para gerar a resposta clínica automática.",
-                "sources": context_chunks
-            }
-
-        models_to_try = []
-        if model_name:
-            models_to_try.append(model_name)
-        models_to_try.extend([
-            "gemini-3.5-flash-lite",
-            "gemini-3.8-flash",
-            "gemini-3.5-flash",
-            "gemini-3.1-flash-lite",
-            "gemini-flash-latest",
-            "gemini-pro-latest",
-            "gemini-2.5-flash-lite"
-        ])
-        models_to_try = list(dict.fromkeys(models_to_try))
-
-        last_error = None
-
-        try:
-            from google import genai
-            from google.genai import types
-
-            client = genai.Client(api_key=key)
-            for m in models_to_try:
-                try:
-                    response = client.models.generate_content(
-                        model=m,
-                        contents=user_prompt,
-                        config=types.GenerateContentConfig(
-                            system_instruction=ODONTO_SYSTEM_PROMPT,
-                            temperature=0.15
-                        )
-                    )
-                    if response and response.text:
-                        increment_usage()
-                        return {
-                            "answer": response.text,
-                            "sources": context_chunks,
-                            "model_used": m
-                        }
-                except Exception as err:
-                    last_error = err
-                    continue
-        except Exception as err:
-            last_error = err
-
-        return {
-            "answer": f"❌ Erro ao conectar com o Google Gemini.\n\nDetalhes do erro: `{str(last_error)}`\n\n**Dica:** Verifique se a sua chave no [Google AI Studio](https://aistudio.google.com/app/apikey) está ativa.",
-            "sources": context_chunks
-        }
-
-    # 2. Provedor OpenAI
-    elif provider.lower() == "openai":
-        key = resolve_api_key("openai", api_key)
-        if not key:
-            return {
-                "answer": "⚠️ **Chave de API da OpenAI não configurada.**\n\nInsira sua chave na barra lateral.",
-                "sources": context_chunks
-            }
-
+            return {"answer": _missing_key_answer(provider), "sources": context_chunks}
         try:
             from openai import OpenAI
-            client = OpenAI(api_key=key)
-            model_to_use = model_name or "gpt-4o-mini"
+            if provider == "groq":
+                client = OpenAI(base_url="https://api.groq.com/openai/v1", api_key=key)
+                model_to_use = model_name or "llama-3.3-70b-versatile"
+            else:
+                client = OpenAI(api_key=key)
+                model_to_use = model_name or "gpt-4o-mini"
             completion = client.chat.completions.create(
                 model=model_to_use,
                 messages=[
                     {"role": "system", "content": ODONTO_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt}
+                    {"role": "user", "content": build_user_prompt(query, context_chunks, history)},
                 ],
-                temperature=0.15
+                temperature=0.2,
             )
             increment_usage()
-            return {
-                "answer": completion.choices[0].message.content,
-                "sources": context_chunks,
-                "model_used": model_to_use
-            }
+            return {"answer": completion.choices[0].message.content, "sources": context_chunks, "model_used": model_to_use}
         except Exception as e:
-            return {
-                "answer": f"❌ Erro ao conectar com a OpenAI: {str(e)}",
-                "sources": context_chunks
-            }
+            return {"answer": f"❌ Erro ao conectar com {provider}: {e}", "sources": context_chunks}
 
-    # 3. Provedor Groq
-    elif provider.lower() == "groq":
-        key = resolve_api_key("groq", api_key)
-        if not key:
-            return {
-                "answer": "⚠️ **Chave de API da Groq não configurada.**\n\nInsira sua chave gratuita da Groq na barra lateral.",
-                "sources": context_chunks
-            }
-        try:
-            from openai import OpenAI
-            client = OpenAI(
-                base_url="https://api.groq.com/openai/v1",
-                api_key=key
-            )
-            model_to_use = model_name or "llama-3.3-70b-versatile"
-            completion = client.chat.completions.create(
-                model=model_to_use,
-                messages=[
-                    {"role": "system", "content": ODONTO_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt}
-                ],
-                temperature=0.15
-            )
-            increment_usage()
-            return {
-                "answer": completion.choices[0].message.content,
-                "sources": context_chunks,
-                "model_used": model_to_use
-            }
-        except Exception as e:
-            return {
-                "answer": f"❌ Erro ao conectar com a Groq: {str(e)}",
-                "sources": context_chunks
-            }
-
-    return {
-        "answer": f"Provedor '{provider}' não suportado.",
-        "sources": context_chunks
-    }
+    return {"answer": f"Provedor '{provider}' não suportado.", "sources": context_chunks}

@@ -111,6 +111,12 @@ HIGH_VALUE_SECTION_KEYWORDS = [
     "conclusao", "discussao", "tecnica", "conduta"
 ]
 
+DENTAL_MARKERS = [
+    "dent", "odont", "oral", "tooth", "teeth", "molar", "pulp", "periodont", "gingiv",
+    "endodont", "maxill", "mandib", "implant", "caries", "enamel", "orthodont", "bucal",
+    "boca", "alveol", "inferior alveolar", "stomatol", "estomatol", "exodont"
+]
+
 def normalize_str(text: str) -> str:
     if not text:
         return ""
@@ -169,13 +175,19 @@ class AcademicSearchService:
         self.europe_pmc_base = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
         self.openalex_base = "https://api.openalex.org/works"
 
-    def build_search_plan(self, question: str, api_key: Optional[str] = None) -> Dict[str, str]:
+    def build_search_plan(
+        self,
+        question: str,
+        api_key: Optional[str] = None,
+        history: Optional[List[Dict[str, Any]]] = None
+    ) -> Dict[str, str]:
         """
-        Planejador de Busca Científica (Padrão ECC - scientific-db-pubmed-database):
-        Decompõe a pergunta do usuário em:
-        1. `en_broad`: Termos clínicos em inglês otimizados para PubMed e Europe PMC.
-        2. `pt_clean`: Termos clínicos em português sem stopwords para SciELO Brasil.
-        3. `intent`: 'procedural' (passo a passo, técnica, conduta, dose) ou 'evidence' (comparação, eficácia).
+        Planejador de Busca Científica:
+        1. `core_question`: a pergunta reescrita de forma autônoma (resolve "e em gestantes?" usando o histórico).
+        2. `en_broad`: termos clínicos em inglês para PubMed e Europe PMC.
+        3. `en_synonyms`: sinônimos/MeSH em inglês usados no reranking.
+        4. `pt_clean`: termos clínicos em português para SciELO e para o acervo local.
+        5. `intent`: 'procedural' (passo a passo, técnica, conduta, dose) ou 'evidence' (comparação, eficácia).
         """
         norm_q = normalize_str(question)
         is_procedural = any(
@@ -198,40 +210,65 @@ class AcademicSearchService:
             except Exception:
                 pass
 
+        history_text = ""
+        if history:
+            recent = [m for m in history[-4:] if m.get("content")]
+            history_text = "\n".join(
+                f"{'Usuário' if m['role'] == 'user' else 'Assistente'}: {m['content'].split('### 📖')[0][:300]}"
+                for m in recent
+            )
+
         if key:
             try:
                 from google import genai
+                from google.genai import types
                 client = genai.Client(api_key=key)
-                prompt = f"""Você é um especialista em busca bibliográfica odontológica no PubMed (MeSH) e SciELO.
-Converta a dúvida clínica abaixo em um JSON estrito com 2 campos:
-1. "en_keywords": 3 a 6 palavras-chave clínicas em INGLÊS para o PubMed (ex: "posterior tooth extraction surgical technique forceps" ou "chlorhexidine peri-implant mucositis"). NÃO use pontuação nem operadores booleanos complexos.
-2. "pt_keywords": 3 a 5 palavras-chave clínicas em PORTUGUÊS para o SciELO, removendo palavras como "qual", "passo a passo", "como fazer" (ex: "exodontia dentes posteriores técnica cirúrgica fórceps").
+                history_block = f"Histórico recente (use só para entender perguntas de acompanhamento):\n{history_text}\n\n" if history_text else ""
+                prompt = f"""Você é bibliotecário especialista em busca odontológica no PubMed (MeSH) e SciELO.
+{history_block}Dúvida atual: "{question}"
 
-Dúvida: "{question}"
-Responda APENAS o JSON válido."""
+Responda um JSON com os campos:
+- "core_question": a dúvida atual reescrita em português como pergunta completa e autônoma (inclua o assunto se a dúvida depender do histórico).
+- "en_keywords": 3 a 6 termos clínicos em INGLÊS para o PubMed, focados no NÚCLEO da dúvida (ex: "lidocaine epinephrine maximum dose dental"). Sem operadores booleanos.
+- "en_synonyms": até 8 sinônimos/termos MeSH em inglês relacionados ao núcleo (ex: ["local anesthetic toxicity", "mg/kg", "cartridge"]).
+- "pt_keywords": 3 a 5 termos clínicos em PORTUGUÊS, sem palavras como "qual", "passo a passo", "como fazer".
+- "intent": "procedural" se pede técnica, passo a passo, protocolo, dose ou conduta; senão "evidence"."""
 
                 resp = client.models.generate_content(
                     model="gemini-3.5-flash-lite",
-                    contents=prompt
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=0.0,
+                        response_mime_type="application/json"
+                    )
                 )
                 if resp and resp.text:
                     raw = resp.text.strip()
                     if "{" in raw and "}" in raw:
-                        json_str = raw[raw.find("{"):raw.rfind("}") + 1]
-                        parsed = json.loads(json_str)
-                        en_kw = parsed.get("en_keywords", "").strip()
-                        pt_kw = parsed.get("pt_keywords", "").strip()
+                        parsed = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+
+                        def as_text(value: Any) -> str:
+                            if isinstance(value, (list, tuple)):
+                                return " ".join(str(v).strip() for v in value if str(v).strip())
+                            return str(value or "").strip()
+
+                        en_kw = as_text(parsed.get("en_keywords"))
                         if en_kw:
+                            llm_intent = as_text(parsed.get("intent")).lower()
                             return {
+                                "core_question": as_text(parsed.get("core_question")) or question,
                                 "en_broad": en_kw,
-                                "pt_clean": pt_kw or pt_clean,
-                                "intent": intent
+                                "en_synonyms": as_text(parsed.get("en_synonyms")),
+                                "pt_clean": as_text(parsed.get("pt_keywords")) or pt_clean,
+                                "intent": llm_intent if llm_intent in ("procedural", "evidence") else intent
                             }
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"Planejador LLM indisponível, usando regras: {e}")
 
         return {
+            "core_question": question,
             "en_broad": rule_en,
+            "en_synonyms": "",
             "pt_clean": pt_clean,
             "intent": intent
         }
@@ -349,6 +386,34 @@ Responda APENAS o JSON válido."""
         except Exception as e:
             print(f"Erro PubMed Summary: {e}")
 
+        # Busca os resumos de todos os artigos numa única chamada (usados no ranqueamento e no contexto)
+        if articles:
+            try:
+                fetch_url = f"{self.pubmed_base}/efetch.fcgi?" + urllib.parse.urlencode(
+                    {"db": "pubmed", "id": ",".join(a["pmid"] for a in articles), "retmode": "xml"}
+                )
+                req_f = urllib.request.Request(fetch_url, headers={"User-Agent": "OdontoMind-TCC/2.0"})
+                with urllib.request.urlopen(req_f, timeout=12) as resp:
+                    root = ET.fromstring(resp.read())
+                abstracts = {}
+                for pa in root.findall(".//PubmedArticle"):
+                    pmid_el = pa.find(".//MedlineCitation/PMID")
+                    if pmid_el is None or not pmid_el.text:
+                        continue
+                    parts = []
+                    for abs_el in pa.findall(".//Abstract/AbstractText"):
+                        text = "".join(abs_el.itertext()).strip()
+                        label = abs_el.attrib.get("Label")
+                        if text:
+                            parts.append(f"{label}: {text}" if label else text)
+                    if parts:
+                        abstracts[pmid_el.text.strip()] = "\n".join(parts)
+                for a in articles:
+                    if a["pmid"] in abstracts:
+                        a["abstract"] = abstracts[a["pmid"]]
+            except Exception as e:
+                print(f"Erro PubMed Abstracts: {e}")
+
         return articles
 
     # -------------------------------------------------------------
@@ -380,7 +445,7 @@ Responda APENAS o JSON válido."""
                     results = data.get("resultList", {}).get("result", [])
                     for item in results:
                         art_id = item.get("id", "")
-                        abstract = item.get("abstractText", "")
+                        abstract = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", item.get("abstractText", ""))).strip()
                         if not abstract and not item.get("pmcid"):
                             continue
                         doi = item.get("doi", "")
@@ -509,12 +574,14 @@ Responda APENAS o JSON válido."""
         source_filter: str = "all",
         max_per_source: int = 2,
         study_type: str = "all_evidence",
-        api_key: Optional[str] = None
+        api_key: Optional[str] = None,
+        plan: Optional[Dict[str, str]] = None
     ) -> List[Dict[str, Any]]:
         """
-        Executa busca em paralelo nas 3 bases (PubMed, Europe PMC, SciELO) usando o Planejador de Busca ECC.
+        Executa busca em paralelo nas 3 bases (PubMed, Europe PMC, SciELO).
+        Recebe `plan` já pronto para não chamar o planejador duas vezes.
         """
-        plan = self.build_search_plan(query, api_key=api_key)
+        plan = plan or self.build_search_plan(query, api_key=api_key)
         en_query = plan["en_broad"]
         pt_clean = plan["pt_clean"]
         intent = plan["intent"]
@@ -678,76 +745,128 @@ Responda APENAS o JSON válido."""
         scored.sort(key=lambda x: (-x[0], x[1]))
         return [item[2] for item in scored[:top_k]]
 
+    @staticmethod
+    def _query_terms(*texts: str) -> List[str]:
+        terms = re.findall(r"[a-z0-9\-]+", normalize_str(" ".join(t for t in texts if t)))
+        stop = PT_CONVERSATIONAL_STOPWORDS | {"and", "the", "for", "with", "dental", "dentistry", "oral", "odontologia"}
+        return list(dict.fromkeys(t for t in terms if len(t) > 2 and t not in stop))
+
+    @staticmethod
+    def _term_coverage(text: str, terms: List[str]) -> float:
+        """Fração dos termos da pergunta que aparecem no texto (0 a 1)."""
+        if not terms:
+            return 0.0
+        norm = normalize_str(text)
+        return sum(1 for t in terms if t in norm) / len(terms)
+
+    def rank_articles(self, articles: List[Dict[str, Any]], terms: List[str], max_articles: int) -> List[Dict[str, Any]]:
+        """
+        Ordena os artigos pela aderência do título+resumo aos termos da pergunta,
+        descarta os que não têm relação e mantém diversidade de bases.
+        """
+        scored = []
+        for art in articles:
+            title_cov = self._term_coverage(art.get("title", ""), terms)
+            abs_cov = self._term_coverage(art.get("abstract", ""), terms)
+            score = title_cov * 2.0 + abs_cov + (0.2 if art.get("has_full_text") else 0.0)
+            # Prioriza literatura odontológica e rebaixa artigos de outras áreas (dermatologia, anestesia geral...)
+            blob = normalize_str(f"{art.get('title', '')} {art.get('abstract', '')} {art.get('journal', '')}")
+            score += 0.3 if any(d in blob for d in DENTAL_MARKERS) else -0.5
+            art["relevance"] = round(score, 3)
+            scored.append(art)
+
+        relevant = [a for a in scored if a["relevance"] >= 0.25] or scored[:2]
+        relevant.sort(key=lambda a: -a["relevance"])
+
+        # Uma passada por base antes de repetir a mesma base
+        picked, seen_repos = [], set()
+        for art in relevant:
+            if art["repo_badge"] not in seen_repos:
+                picked.append(art)
+                seen_repos.add(art["repo_badge"])
+        for art in relevant:
+            if art not in picked:
+                picked.append(art)
+        return sorted(picked[:max_articles], key=lambda a: -a["relevance"])
+
     def live_multi_search_and_prepare_context(
         self,
         question: str,
         source_filter: str = "all",
         api_key: Optional[str] = None,
         max_articles: int = 5,
-        local_rag: Optional[Any] = None
+        local_rag: Optional[Any] = None,
+        history: Optional[List[Dict[str, Any]]] = None,
+        max_chunks: int = 8
     ) -> Dict[str, Any]:
         """
-        Arquitetura RAG Híbrida (Padrão ECC):
-        1. Planeja a busca bilíngue (MeSH em Inglês + Termos Clínicos em Português).
-        2. Consulta em paralelo PubMed Central, Europe PMC e SciELO Brasil.
-        3. Executa Reranking nas seções completas dos artigos (priorizando Métodos, Técnicas, Resultados e Conclusões).
-        4. Combina com os protocolos clínicos relevantes do Compêndio Padrão-Ouro local (Malamed, Hupp/Peterson, Cohen, Lindhe, Baratieri, Neville).
+        RAG Híbrido:
+        1. Planeja a busca uma única vez (reescreve a pergunta, termos EN/PT, intenção).
+        2. Consulta PubMed, Europe PMC e SciELO em paralelo, com mais candidatos do que o necessário.
+        3. Filtra os artigos pela aderência à pergunta e baixa o conteúdo deles em paralelo.
+        4. Junta trechos dos artigos e do Compêndio local e mantém só os mais relevantes para o núcleo da pergunta.
         """
-        plan = self.build_search_plan(question, api_key=api_key)
+        plan = self.build_search_plan(question, api_key=api_key, history=history)
+        core_question = plan.get("core_question") or question
         en_keywords = plan["en_broad"]
         pt_keywords = plan["pt_clean"]
         intent = plan["intent"]
+        terms = self._query_terms(en_keywords, plan.get("en_synonyms", ""), pt_keywords)
 
-        articles = self.search_all_sources(
-            query=question,
+        candidates = self.search_all_sources(
+            query=core_question,
             source_filter=source_filter,
-            max_per_source=2,
+            max_per_source=4,
             study_type="all_evidence",
-            api_key=api_key
+            api_key=api_key,
+            plan=plan
         )
-        articles = articles[:max_articles]
+        articles = self.rank_articles(candidates, terms, max_articles)
 
-        all_chunks = []
+        pool: List[Dict[str, Any]] = []
 
-        # 1. Se disponível, consulta também o Compêndio Padrão-Ouro e Acervo Local (Fusão Híbrida)
+        # 1. Compêndio e acervo local
         if local_rag is not None:
             try:
-                local_k = 3 if intent == "procedural" else 2
-                local_excerpts = local_rag.search_relevant_excerpts(question, top_k=local_k)
-                for lex in local_excerpts:
-                    # Inclui o protocolo do livro/compêndio se tiver boa aderência lexical/semântica
-                    if lex.get("hybrid_score", 0) >= 0.75 or intent == "procedural":
-                        all_chunks.append(lex)
+                local_query = f"{core_question} {pt_keywords}"
+                for lex in local_rag.search_relevant_excerpts(local_query, top_k=4):
+                    lex["_score"] = self._term_coverage(lex["text"], terms) * 3.0 + lex.get("hybrid_score", 0) * 0.5
+                    pool.append(lex)
             except Exception as e:
                 print(f"Aviso ao consultar RAG local na fusão híbrida: {e}")
 
-        # 2. Extrai e faz Reranking dos artigos científicos encontrados ao vivo
-        for art in articles:
-            raw_chunks = self.fetch_article_content(art)
-            best_chunks = self.rerank_article_chunks(
-                raw_chunks,
-                en_keywords=en_keywords,
-                pt_keywords=pt_keywords,
-                top_k=2
-            )
+        # 2. Conteúdo dos artigos (download em paralelo)
+        with ThreadPoolExecutor(max_workers=max(1, len(articles))) as executor:
+            contents = list(executor.map(self.fetch_article_content, articles))
+
+        for art, raw_chunks in zip(articles, contents):
+            best_chunks = self.rerank_article_chunks(raw_chunks, en_keywords=en_keywords, pt_keywords=pt_keywords, top_k=2)
             for c in best_chunks:
-                all_chunks.append({
+                sec_norm = normalize_str(c.get("section", ""))
+                section_bonus = 0.4 if any(h in sec_norm for h in HIGH_VALUE_SECTION_KEYWORDS + ["abstract", "resumo"]) else 0.0
+                pool.append({
                     "text": c["text"],
                     "source": f"{art['authors']} ({art['year']}) - {art['journal']} [{art['repo_badge']}]",
                     "page": c.get("section", "Resumo"),
                     "doc_type": "article",
                     "title": art["title"],
                     "authors": art["authors"],
-                    "journal": f"{art['journal']} ({art['repo_badge']})",
+                    "journal": art["journal"],
                     "year": art["year"],
                     "doi": art["doi"],
                     "url": art["url"],
-                    "repo_badge": art["repo_badge"]
+                    "repo_badge": art["repo_badge"],
+                    "_score": self._term_coverage(c["text"], terms) * 3.0 + art.get("relevance", 0) + section_bonus
                 })
 
+        # 3. Seleção final: só os trechos que tratam do núcleo da pergunta
+        pool.sort(key=lambda c: -c.get("_score", 0))
+        selected = [c for c in pool if c.get("_score", 0) >= 0.6][:max_chunks] or pool[:3]
+
         return {
+            "core_question": core_question,
             "keywords": f"EN: {en_keywords} | PT: {pt_keywords}",
-            "intent": "Protocolo Clínico / Passo a Passo" if intent == "procedural" else "Síntese de Evidências Científicas",
+            "intent": "Protocolo clínico / passo a passo" if intent == "procedural" else "Síntese de evidências",
             "articles": articles,
-            "chunks": all_chunks
+            "chunks": selected
         }
