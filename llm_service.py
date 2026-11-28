@@ -73,7 +73,7 @@ Toda a resposta gira em torno desse núcleo. Se a pergunta tiver várias partes,
 
 A PRIMEIRA linha da resposta é exatamente:
 CONFIANÇA: <Alta|Moderada|Baixa> — <motivo em até 12 palavras>
-  • Alta: as fontes respondem diretamente ao núcleo e concordam (diretriz, revisão sistemática, ensaio clínico ou consenso de livro-texto).
+  • Alta: as fontes respondem diretamente ao núcleo e concordam, e incluem diretriz, revisão sistemática ou ensaio clínico randomizado (veja o "Nível de evidência" de cada fragmento).
   • Moderada: as fontes respondem só em parte, são estudos menores ou há divergência entre elas.
   • Baixa: as fontes quase não tratam do núcleo e a resposta depende de conhecimento geral.
 
@@ -162,6 +162,7 @@ def build_context_text(context_chunks: List[Dict[str, Any]]) -> str:
                 f"[F{i}] ARTIGO CIENTÍFICO ({chunk.get('repo_badge', 'Artigo')})\n"
                 f"Título: {chunk.get('title', '')}\n"
                 f"Citação: {format_source_label(chunk)}\n"
+                f"Nível de evidência (tipo de estudo): {chunk.get('evidence_level') or 'não informado'}\n"
                 f"Link: {chunk.get('url', '')}\n"
                 f"Conteúdo:\n{chunk['text']}"
             )

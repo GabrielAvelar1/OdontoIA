@@ -44,6 +44,13 @@ def normalize_text(text: str) -> str:
     nfkd = unicodedata.normalize("NFKD", text.lower())
     return "".join([c for c in nfkd if not unicodedata.combining(c)])
 
+def token_root(token: str) -> str:
+    """Radical simples para português: tira o final para casar plural/singular e variações (tubetes→tubet)."""
+    if len(token) <= 4:
+        return token
+    return token[: max(4, len(token) - 2)]
+
+
 def extract_search_tokens(query: str) -> List[str]:
     """Extrai termos clínicos relevantes em português/inglês e expande sinônimos odontológicos."""
     norm = normalize_text(query)
@@ -196,7 +203,7 @@ class OdontoRAG:
             )
         return len(documents)
 
-    def add_article(self, article: Dict[str, Any], chunks: List[Dict[str, Any]]) -> int:
+    def add_article(self, article: Dict[str, Any], chunks: List[Dict[str, Any]], collection: str = "acervo", record: bool = True) -> int:
         """
         Adiciona fragmentos de um artigo científico (PubMed, SciELO, Europe PMC) com metadados completos.
         """
@@ -233,7 +240,11 @@ class OdontoRAG:
                 "year": year,
                 "doi": doi,
                 "url": url,
-                "repo_badge": repo_badge
+                "repo_badge": repo_badge,
+                "collection": collection,
+                "evidence_level": article.get("evidence_level", ""),
+                "evidence_rank": int(article.get("evidence_rank", 0) or 0),
+                "pmid": str(article.get("pmid", "")),
             })
             ids.append(chunk_id)
 
@@ -243,7 +254,8 @@ class OdontoRAG:
             ids=ids
         )
 
-        self._record_indexed_article(article, len(documents))
+        if record:
+            self._record_indexed_article(article, len(documents))
         return len(documents)
 
     def _record_indexed_article(self, article: Dict[str, Any], chunks_count: int):
@@ -267,70 +279,90 @@ class OdontoRAG:
         except Exception:
             return []
 
-    def search_relevant_excerpts(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
-        """
-        Busca Híbrida (Semântica Vetorial ChromaDB + Reranking Lexical e Sinônimos Clínicos).
-        Garante que termos específicos em português (ex: 'passo a passo extração dentes posteriores',
-        'fórceps 18R', 'sindesmotomia', 'curetas Gracey') encontrem o capítulo exato com precisão máxima.
-        """
+    def _load_corpus(self) -> Dict[str, Any]:
+        """Mantém em memória textos, metadados e vetores do acervo (recarrega quando o acervo muda)."""
         count = self.collection.count()
-        if count == 0:
+        cache = getattr(self, "_corpus_cache", None)
+        if cache and cache["count"] == count:
+            return cache
+        import numpy as np
+        data = self.collection.get(include=["documents", "metadatas", "embeddings"])
+        emb = np.array(data["embeddings"], dtype=np.float32) if count else np.zeros((0, 384), dtype=np.float32)
+        if len(emb):
+            emb /= np.linalg.norm(emb, axis=1, keepdims=True) + 1e-9
+        self._corpus_cache = {
+            "count": count,
+            "docs": data["documents"],
+            "metas": data["metadatas"],
+            "norm": [normalize_text(d + " " + (m or {}).get("title", "")) for d, m in zip(data["documents"], data["metadatas"])],
+            "emb": emb,
+        }
+        return self._corpus_cache
+
+    def search_relevant_excerpts(self, query: str, top_k: int = 5, extra_terms: str = "") -> List[Dict[str, Any]]:
+        """
+        Busca híbrida em TODO o acervo:
+        - similaridade vetorial (embeddings) de cada trecho com a pergunta;
+        - palavras-chave com radical simples em português ("tubetes" encontra "tubete") e sinônimos clínicos.
+        Antes, só os 20 vizinhos vetoriais eram avaliados por palavra-chave; trechos com o termo exato,
+        mas vetorialmente distantes, ficavam de fora.
+        `extra_terms`: descritores em inglês do planejador, para achar diretrizes e artigos em inglês.
+        Peso das fontes: Biblioteca de Referência sobe; Compêndio (síntese escrita por IA) desce.
+        """
+        import numpy as np
+        if self.collection.count() == 0:
             self.ensure_seed_library()
-            count = self.collection.count()
-            if count == 0:
+            if self.collection.count() == 0:
                 return []
 
-        # Recupera um pool amplo de candidatos para reranking híbrido
-        candidate_pool_size = min(max(top_k * 4, 20), count)
-        results = self.collection.query(
-            query_texts=[query],
-            n_results=candidate_pool_size
-        )
+        corpus = self._load_corpus()
+        q_vec = np.array(self.embedding_fn([f"{query} {extra_terms}".strip()])[0], dtype=np.float32)
+        q_vec /= np.linalg.norm(q_vec) + 1e-9
+        cos = corpus["emb"] @ q_vec
+        # Mesma escala de antes: distância L2² entre vetores normalizados = 2 - 2·cos
+        vector_scores = 1.0 / (1.0 + np.maximum(0.0, 2.0 - 2.0 * cos))
 
-        search_tokens = extract_search_tokens(query)
+        roots = [token_root(t) for t in extract_search_tokens(f"{query} {extra_terms}")]
+        roots = list(dict.fromkeys(r for r in roots if r))
+        lexical_scores = np.zeros(len(corpus["docs"]), dtype=np.float32)
+        if roots:
+            for i, norm_doc in enumerate(corpus["norm"]):
+                hits = 0.0
+                for r in roots:
+                    n = norm_doc.count(r)
+                    if n:
+                        hits += 1.0 + (0.35 if n > 1 else 0.0)
+                lexical_scores[i] = (hits / len(roots)) * 2.5
+
+        hybrid = vector_scores + lexical_scores
+        for i, meta in enumerate(corpus["metas"]):
+            meta = meta or {}
+            if meta.get("collection") == "referencia":
+                hybrid[i] += 0.6
+            elif meta.get("source") == PDF_FILENAME:
+                hybrid[i] *= 0.8
         candidates = []
-
-        if results and "documents" in results and results["documents"]:
-            docs = results["documents"][0]
-            metas = results["metadatas"][0]
-            distances = results.get("distances", [[1.0] * len(docs)])[0]
-
-            for doc, meta, dist in zip(docs, metas, distances):
-                norm_doc = normalize_text(doc + " " + meta.get("title", ""))
-                # Pontuação vetorial (menor distância = maior similaridade)
-                vector_score = 1.0 / (1.0 + max(0.0, float(dist)))
-
-                # Pontuação lexical (presença de termos clínicos e sinônimos expandidos)
-                lexical_hits = 0
-                for tok in search_tokens:
-                    if tok in norm_doc:
-                        lexical_hits += 1
-                        # Bônus se o termo aparece múltiplas vezes no trecho
-                        if norm_doc.count(tok) > 1:
-                            lexical_hits += 0.35
-
-                lexical_score = (lexical_hits / max(1, len(search_tokens))) * 2.5
-                hybrid_score = vector_score + lexical_score
-
-                candidates.append({
-                    "text": doc,
-                    "source": meta.get("source", "Desconhecido"),
-                    "page": meta.get("page", "?"),
-                    "doc_type": meta.get("doc_type", "pdf"),
-                    "title": meta.get("title", ""),
-                    "authors": meta.get("authors", ""),
-                    "journal": meta.get("journal", ""),
-                    "year": meta.get("year", ""),
-                    "doi": meta.get("doi", ""),
-                    "url": meta.get("url", ""),
-                    "repo_badge": meta.get("repo_badge", "📘 Compêndio/Livro"),
-                    "distance": dist,
-                    "hybrid_score": hybrid_score
-                })
-
-        # Ordena pelo score híbrido decrescente
-        candidates.sort(key=lambda x: x["hybrid_score"], reverse=True)
-        return candidates[:top_k]
+        for i in np.argsort(-hybrid)[:top_k]:
+            meta = corpus["metas"][i] or {}
+            candidates.append({
+                "text": corpus["docs"][i],
+                "source": meta.get("source", "Desconhecido"),
+                "page": meta.get("page", "?"),
+                "doc_type": meta.get("doc_type", "pdf"),
+                "title": meta.get("title", ""),
+                "authors": meta.get("authors", ""),
+                "journal": meta.get("journal", ""),
+                "year": meta.get("year", ""),
+                "doi": meta.get("doi", ""),
+                "url": meta.get("url", ""),
+                "repo_badge": meta.get("repo_badge", "📘 Compêndio/Livro"),
+                "evidence_level": meta.get("evidence_level", ""),
+                "evidence_rank": meta.get("evidence_rank", 0),
+                "collection": meta.get("collection", ""),
+                "distance": float(2.0 - 2.0 * cos[i]),
+                "hybrid_score": float(hybrid[i]),
+            })
+        return candidates
 
     def get_stats(self) -> Dict[str, Any]:
         """Retorna estatísticas sobre o acervo indexado."""

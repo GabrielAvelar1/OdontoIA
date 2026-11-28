@@ -7,6 +7,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Optional
+from evidence import classify as classify_evidence, ranking_bonus
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -381,7 +382,8 @@ Responda um JSON com os campos:
                         "year": pubdate,
                         "doi": doi,
                         "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
-                        "has_full_text": bool(pmcid)
+                        "has_full_text": bool(pmcid),
+                        "pubtypes": item.get("pubtype", []),
                     })
         except Exception as e:
             print(f"Erro PubMed Summary: {e}")
@@ -469,7 +471,8 @@ Responda um JSON com os campos:
                             "doi": doi,
                             "url": url_art,
                             "abstract": abstract,
-                            "has_full_text": item.get("isOpenAccess") == "Y"
+                            "has_full_text": item.get("isOpenAccess") == "Y",
+                            "pubtypes": (item.get("pubTypeList") or {}).get("pubType", []),
                         })
                     if len(articles) >= max_results:
                         articles = articles[:max_results]
@@ -606,6 +609,10 @@ Responda um JSON com os campos:
                     all_articles.extend(arts)
                 except Exception as err:
                     print(f"Erro na busca: {err}")
+
+        for art in all_articles:
+            rank, label = classify_evidence(art.get("pubtypes", []), art.get("journal", ""), art.get("title", ""))
+            art["evidence_rank"], art["evidence_level"] = rank, label
 
         # Deduplicação por DOI ou título normalizado (Padrão ECC)
         seen_keys = set()
@@ -769,6 +776,7 @@ Responda um JSON com os campos:
             title_cov = self._term_coverage(art.get("title", ""), terms)
             abs_cov = self._term_coverage(art.get("abstract", ""), terms)
             score = title_cov * 2.0 + abs_cov + (0.2 if art.get("has_full_text") else 0.0)
+            score += ranking_bonus(art.get("evidence_rank", 0))
             # Prioriza literatura odontológica e rebaixa artigos de outras áreas (dermatologia, anestesia geral...)
             blob = normalize_str(f"{art.get('title', '')} {art.get('abstract', '')} {art.get('journal', '')}")
             score += 0.3 if any(d in blob for d in DENTAL_MARKERS) else -0.5
@@ -829,8 +837,13 @@ Responda um JSON com os campos:
         if local_rag is not None:
             try:
                 local_query = f"{core_question} {pt_keywords}"
-                for lex in local_rag.search_relevant_excerpts(local_query, top_k=4):
+                en_terms = f"{en_keywords} {plan.get('en_synonyms', '')}"
+                for lex in local_rag.search_relevant_excerpts(local_query, top_k=6, extra_terms=en_terms):
                     lex["_score"] = self._term_coverage(lex["text"], terms) * 3.0 + lex.get("hybrid_score", 0) * 0.5
+                    if lex.get("collection") == "referencia":
+                        lex["_score"] += 0.8 + ranking_bonus(lex.get("evidence_rank", 0))  # diretriz/revisão curada
+                    elif "Compendio_Clinico" in str(lex.get("source", "")):
+                        lex["_score"] *= 0.75  # síntese didática: só entra quando não há fonte melhor
                     pool.append(lex)
             except Exception as e:
                 print(f"Aviso ao consultar RAG local na fusão híbrida: {e}")
@@ -856,7 +869,9 @@ Responda um JSON com os campos:
                     "doi": art["doi"],
                     "url": art["url"],
                     "repo_badge": art["repo_badge"],
-                    "_score": self._term_coverage(c["text"], terms) * 3.0 + art.get("relevance", 0) + section_bonus
+                    "evidence_level": art.get("evidence_level", ""),
+                    "evidence_rank": art.get("evidence_rank", 0),
+                    "_score": self._term_coverage(c["text"], terms) * 3.0 + art.get("relevance", 0) + section_bonus + ranking_bonus(art.get("evidence_rank", 0)) * 0.5
                 })
 
         # 3. Seleção final: só os trechos que tratam do núcleo da pergunta

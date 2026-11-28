@@ -5,6 +5,8 @@ from typing import Any, Dict, List, Optional
 
 import streamlit as st
 
+from citation_check import check_quotes, summarize as summarize_checks
+
 # Paleta "porcelana clínica": marfim de esmalte, verde-petróleo e um acento âmbar para alertas.
 CSS = """
 <style>
@@ -87,7 +89,7 @@ CSS = """
 [class*="st-key-direct_"] p { font-size: 1.05rem; line-height: 1.6; margin-bottom: 0.25rem; }
 
 /* Selo de origem e certeza (antes da resposta direta) */
-.om-verdict { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; margin: 0 0 0.75rem 0; }
+.om-verdict { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0.5rem; margin: 0 0 0.75rem 0; }
 .om-verdict-item {
   border: 1px solid var(--om-line); background: var(--om-surface); border-radius: 8px; padding: 0.6rem 0.85rem;
 }
@@ -107,7 +109,11 @@ CSS = """
 .om-lvl-alta .om-meter i { background: var(--om-teal); }
 .om-lvl-moderada .om-meter i:nth-child(-n+2) { background: var(--om-amber); }
 .om-lvl-baixa .om-meter i:first-child { background: var(--om-red); }
-@media (max-width: 640px) { .om-verdict { grid-template-columns: 1fr; } }
+@media (max-width: 820px) { .om-verdict { grid-template-columns: 1fr; } }
+.om-check { display: inline-block; font-size: 0.72rem; font-weight: 600; border-radius: 4px; padding: 0 0.35rem; margin-left: 0.3rem; font-style: normal; }
+.om-check-ok { color: var(--om-teal); background: var(--om-teal-soft); }
+.om-check-warn { color: var(--om-amber); background: var(--om-amber-soft); }
+.om-check-bad { color: var(--om-red); background: var(--om-red-soft); }
 
 /* Citações [F1] no texto */
 .om-cite {
@@ -137,6 +143,13 @@ CSS = """
   border-radius: 4px; padding: 0.05rem 0.4rem;
 }
 .om-source-kind { font-size: 0.75rem; color: var(--om-muted); }
+.om-evid {
+  display: inline-block; margin-left: 0.35rem; padding: 0 0.4rem; border-radius: 4px; font-weight: 600;
+  border: 1px solid var(--om-line); color: var(--om-muted);
+}
+.om-evid-1, .om-evid-2 { color: var(--om-teal); border-color: rgba(79, 209, 188, 0.45); }
+.om-evid-3, .om-evid-4 { color: var(--om-amber); border-color: rgba(242, 196, 107, 0.45); }
+.om-evid-5, .om-evid-6, .om-evid-7 { color: var(--om-red); border-color: rgba(244, 151, 138, 0.45); }
 .om-source-title { font-weight: 600; color: var(--om-ink); margin: 0.25rem 0; line-height: 1.35; }
 .om-source-title a { color: var(--om-ink); text-decoration: underline; text-decoration-color: var(--om-line); }
 .om-source-title a:hover { text-decoration-color: var(--om-teal); }
@@ -278,7 +291,35 @@ def compute_basis(answer: str, sources: List[Dict[str, Any]]) -> Dict[str, Any]:
     return {"icon": icon, "title": title, "detail": detail, "kind": "partial" if has_general else "sourced"}
 
 
-def render_verdict(level: str, reason: str, basis: Dict[str, Any]) -> None:
+_CHECK_BADGES = {
+    "exato": ("ok", "✓ conferido na fonte"),
+    "parecido": ("ok", "✓ conferido (pequenas diferenças)"),
+    "outra": ("warn", "⚠ está em outra fonte: F{n}"),
+    "ausente": ("bad", "✗ não encontrado nas fontes"),
+}
+
+
+def _checks_box(summary: Dict[str, int]) -> str:
+    total, ok = summary["total"], summary["ok"]
+    if total == 0:
+        lvl, value, detail = "moderada", "Sem trechos literais", "A resposta não trouxe citações entre aspas para conferir."
+    else:
+        lvl = "alta" if ok == total else ("moderada" if ok >= total / 2 else "baixa")
+        value = f"{ok} de {total} conferidas"
+        parts = []
+        if summary["wrong_source"]:
+            parts.append(f"{summary['wrong_source']} com número de fonte trocado")
+        if summary["missing"]:
+            parts.append(f"{summary['missing']} não encontrada(s) — possível erro da IA")
+        detail = "; ".join(parts) or "Todos os trechos entre aspas existem nas fontes citadas."
+    return (
+        f'<div class="om-verdict-item om-lvl-{lvl}"><div class="om-verdict-label">Citações verificadas</div>'
+        f'<div class="om-verdict-value">{html.escape(value)}</div>'
+        f'<div class="om-verdict-detail">{html.escape(detail)}</div></div>'
+    )
+
+
+def render_verdict(level: str, reason: str, basis: Dict[str, Any], checks_summary: Optional[Dict[str, int]] = None) -> None:
     level_key = level.lower() if level else ""
     if level_key not in ("alta", "moderada", "baixa"):
         level_key, level = "baixa" if basis["kind"] == "none" else "moderada", "Não informada"
@@ -291,23 +332,50 @@ def render_verdict(level: str, reason: str, basis: Dict[str, Any]) -> None:
         f'<div class="om-verdict-detail">{html.escape(basis["detail"])}</div></div>'
         f'<div class="om-verdict-item om-lvl-{level_key}"><div class="om-verdict-label">Nível de certeza</div>'
         f'<div class="om-verdict-value">{meter}{html.escape(level)}</div>'
-        f'<div class="om-verdict-detail">{html.escape(reason)}</div></div></div>',
+        f'<div class="om-verdict-detail">{html.escape(reason)}</div></div>'
+        + (_checks_box(checks_summary) if checks_summary is not None else "")
+        + '</div>',
         unsafe_allow_html=True,
     )
 
 
-def render_answer(answer: str, key: str, sources: Optional[List[Dict[str, Any]]] = None) -> None:
+def _annotate_quotes(markdown_text: str, checks: List[Dict[str, Any]]) -> str:
+    """Marca cada linha da Comprovação textual com um marcador que vira selo depois do escape de HTML."""
+    for i, chk in enumerate(checks):
+        line = chk["line"]
+        if line and line in markdown_text:
+            markdown_text = markdown_text.replace(line, f"{line} ⟦CHK{i}⟧", 1)
+    return markdown_text
+
+
+def _render_check_badges(html_text: str, checks: List[Dict[str, Any]]) -> str:
+    for i, chk in enumerate(checks):
+        cls, label = _CHECK_BADGES[chk["status"]]
+        html_text = html_text.replace(
+            f"⟦CHK{i}⟧", f'<span class="om-check om-check-{cls}">{html.escape(label.format(n=chk.get("found_in")))}</span>'
+        )
+    return html_text
+
+
+def render_answer(answer: str, key: str, sources: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """Desenha a resposta e devolve o resumo da verificação (usado também na avaliação)."""
     conf = extract_confidence(answer)
     answer = conf["body"]
+    checks: List[Dict[str, Any]] = []
+    summary = None
     if sources is not None and not answer.lstrip().startswith(("⚠️", "❌")):
-        render_verdict(conf["level"], conf["reason"], compute_basis(answer, sources))
+        checks = check_quotes(answer, sources)
+        summary = summarize_checks(checks)
+        render_verdict(conf["level"], conf["reason"], compute_basis(answer, sources), summary)
     parts = split_answer(answer)
     if parts["direct"]:
         with st.container(key=f"direct_{key}"):
             st.markdown('<div class="om-direct-label">Resposta direta</div>', unsafe_allow_html=True)
             st.markdown(_style_citations(parts["direct"]), unsafe_allow_html=True)
     if parts["rest"]:
-        st.markdown(_style_citations(parts["rest"]), unsafe_allow_html=True)
+        annotated = _annotate_quotes(parts["rest"], checks)
+        st.markdown(_render_check_badges(_style_citations(annotated), checks), unsafe_allow_html=True)
+    return {"confidence": conf["level"], "checks": summary}
 
 
 def render_meta(items: List[str]) -> None:
@@ -321,6 +389,9 @@ def _source_card(idx: int, src: Dict[str, Any]) -> str:
     excerpt = esc(src.get("text", ""))
     if src.get("doc_type") == "article":
         kind = esc(src.get("repo_badge", "Artigo científico"))
+        if src.get("evidence_level"):
+            rank = int(src.get("evidence_rank") or 0)
+            kind += f' <span class="om-evid om-evid-{rank}">{esc(src["evidence_level"])}</span>'
         title = esc(src.get("title") or "Artigo sem título")
         url = src.get("url") or (f"https://doi.org/{src['doi']}" if src.get("doi") else "")
         title_html = f'<a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">{title}</a>' if url else title

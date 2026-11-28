@@ -5,7 +5,10 @@ from rag_engine import OdontoRAG, DOCUMENTS_PATH
 from llm_service import stream_answer, resolve_api_key, PROVIDERS, DEFAULT_GEMINI_MODEL
 from academic_search_service import AcademicSearchService
 from usage_tracker import get_today_usage
+import time
 import ui
+import pipeline
+from reference_library import ensure_reference_library
 
 # Carrega variáveis de ambiente
 load_dotenv()
@@ -29,6 +32,15 @@ def get_academic_service():
 
 rag = get_rag_engine()
 academic = get_academic_service()
+
+
+@st.cache_resource(show_spinner="Preparando a Biblioteca de Referência (diretrizes e revisões Cochrane)...")
+def load_reference_library():
+    # Roda uma vez por servidor: baixa do PubMed só o que ainda não está indexado
+    return ensure_reference_library(rag, academic)
+
+
+load_reference_library()
 
 # Inicializa o histórico de mensagens
 if "messages" not in st.session_state:
@@ -170,6 +182,8 @@ def meta_items(msg):
         items.append(msg["intent"])
     if msg.get("model_used"):
         items.append(f"IA: {msg['model_used']}")
+    if msg.get("timing"):
+        items.append(msg["timing"])
     if msg.get("keywords"):
         items.append(f"Descritores: {msg['keywords']}")
     return items
@@ -228,59 +242,52 @@ with nav_chat:
 
         with st.chat_message("assistant", avatar="🦷"):
             history = history_for_llm()
-            keywords_used = intent_detected = None
-            question_for_llm = user_query
+            mode_label = "Pesquisa ao vivo" if mode_option == "live" else "Só meu acervo"
+            status_label = "Pesquisando na literatura..." if mode_option == "live" else "Pesquisando no seu acervo..."
 
-            if mode_option == "live":
-                mode_label = "Pesquisa ao vivo"
-                with st.status("Pesquisando na literatura...", expanded=False) as status:
-                    status.write("Planejando os descritores e consultando PubMed, SciELO e Europe PMC...")
-                    search_data = academic.live_multi_search_and_prepare_context(
-                        question=user_query,
-                        source_filter=repo_choice,
-                        api_key=active_key,
-                        max_articles=5,
-                        local_rag=rag,
-                        history=history,
-                    )
-                    keywords_used = search_data.get("keywords")
-                    intent_detected = search_data.get("intent")
-                    sources_found = search_data.get("chunks", [])
-                    if not sources_found:
-                        status.write("Nada relevante nas bases ao vivo; usando o Compêndio Clínico.")
-                        sources_found = rag.search_relevant_excerpts(user_query, top_k=4)
-                    status.update(
-                        label=f"{len(search_data.get('articles', []))} artigos analisados · {len(sources_found)} trechos selecionados",
-                        state="complete",
-                    )
-            else:
-                mode_label = "Só meu acervo"
-                with st.status("Pesquisando no seu acervo...", expanded=False) as status:
-                    sources_found = rag.search_relevant_excerpts(user_query, top_k=6)
-                    status.update(label=f"{len(sources_found)} trechos encontrados no acervo", state="complete")
+            with st.status(status_label, expanded=False) as status:
+                if mode_option == "live":
+                    status.write("Planejando os descritores e consultando PubMed, SciELO, Europe PMC e a Biblioteca de Referência...")
+                search = pipeline.search(user_query, mode_option, repo_choice, history, active_key, rag, academic)
+                sources_found = search["chunks"]
+                label = f"{len(sources_found)} trechos selecionados"
+                if search["articles_found"]:
+                    label = f"{search['articles_found']} artigos analisados · " + label
+                label += " · ⚡ busca em cache" if search["cached"] else f" · {search['seconds']:.0f} s"
+                status.update(label=label, state="complete")
 
             meta = {}
-            placeholder = st.empty()
-            with placeholder.container():
-                answer = st.write_stream(stream_answer(
-                    query=question_for_llm,
-                    context_chunks=sources_found,
-                    history=history,
-                    api_key=user_key,
-                    model_name=model_choice,
-                    meta=meta,
-                    provider=provider,
-                ))
-            placeholder.empty()
+            t_answer = time.time()
+            cached = pipeline.get_cached_answer(user_query, provider, model_choice, history, sources_found)
+            if cached:
+                answer, meta["model_used"] = cached
+                meta["cached"] = True
+            else:
+                placeholder = st.empty()
+                with placeholder.container():
+                    answer = st.write_stream(stream_answer(
+                        query=user_query,
+                        context_chunks=sources_found,
+                        history=history,
+                        api_key=user_key,
+                        model_name=model_choice,
+                        meta=meta,
+                        provider=provider,
+                    ))
+                placeholder.empty()
+                answer = answer if isinstance(answer, str) else "".join(map(str, answer))
+                pipeline.store_answer(user_query, provider, model_choice, history, sources_found, answer, meta.get("model_used"))
 
             new_msg = {
                 "role": "assistant",
-                "content": answer if isinstance(answer, str) else "".join(map(str, answer)),
+                "content": answer,
                 "sources": sources_found,
-                "keywords": keywords_used,
-                "intent": intent_detected,
+                "keywords": search.get("keywords"),
+                "intent": search.get("intent"),
                 "mode": mode_label,
                 "model_used": meta.get("model_used"),
+                "timing": "⚡ resposta em cache" if meta.get("cached") else
+                          f"⏱ busca {search['seconds']:.0f} s · resposta {time.time() - t_answer:.0f} s",
             }
             ui.render_answer(new_msg["content"], key=f"h{len(st.session_state.messages)}", sources=sources_found)
             ui.render_meta(meta_items(new_msg))
