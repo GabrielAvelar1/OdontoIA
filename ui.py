@@ -25,7 +25,11 @@ CSS = """
 }
 
 #MainMenu, footer { visibility: hidden; }
-.block-container { max-width: 980px; padding-top: 2rem; padding-bottom: 6rem; }
+/* Esconde Share, estrela, editar, Fork e GitHub (Streamlit Cloud). Não esconda stToolbar nem
+   stHeader inteiros: o botão » que abre a barra lateral fica dentro deles. */
+[data-testid="stToolbarActions"], [data-testid="stMainMenu"], [data-testid="stAppDeployButton"] { display: none !important; }
+/* A barra superior tem 60px: o espaço acima evita que ela corte o logo */
+.block-container { max-width: 980px; padding-top: 4.5rem; padding-bottom: 6rem; }
 
 /* ---------- Cabeçalho ---------- */
 .om-brand { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.25rem; }
