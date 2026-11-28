@@ -165,6 +165,33 @@ CSS = """
   font-size: 0.85rem; color: var(--om-ink); background: var(--om-canvas); white-space: pre-wrap;
 }
 
+/* ---------- Controles junto da caixa de pergunta ---------- */
+[data-testid="stBottomBlockContainer"] { padding-bottom: 1.25rem; }
+.st-key-composer_tools { gap: 0.5rem; }
+.st-key-composer_tools [data-testid="stPopover"] button {
+  min-height: 2rem; padding: 0.25rem 0.75rem; border-radius: 999px;
+  background: transparent; border: 1px solid var(--om-line); color: var(--om-muted);
+}
+.st-key-composer_tools [data-testid="stPopover"] button:hover:not(:disabled) {
+  border-color: var(--om-teal); color: var(--om-ink);
+}
+.st-key-composer_tools [data-testid="stPopover"] button:focus-visible {
+  outline: 2px solid var(--om-teal); outline-offset: 2px;
+}
+.st-key-composer_tools [data-testid="stPopover"] button p { font-size: 0.8rem; white-space: nowrap; }
+/* Celular: os três botões cabem em uma linha (nomes longos terminam em reticências) */
+@media (max-width: 640px) {
+  [data-testid="stBottomBlockContainer"] { padding-top: 0.5rem; padding-bottom: 0.75rem; }
+  .st-key-composer_tools { flex-wrap: nowrap; gap: 0.25rem; }
+  .st-key-composer_tools > * { flex: 0 1 auto !important; min-width: 0 !important; }
+  .st-key-composer_tools [data-testid="stPopover"] button { padding: 0.25rem 0.5rem; max-width: 100%; }
+  .st-key-composer_tools [data-testid="stPopover"] button > div { min-width: 0; }
+  .st-key-composer_tools [data-testid="stPopover"] button > div > div[aria-hidden="true"] { display: none; }
+  .st-key-composer_tools [data-testid="stPopover"] button p {
+    font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis;
+  }
+}
+
 /* ---------- Diversos ---------- */
 .om-disclaimer { text-align: center; color: var(--om-muted); font-size: 0.75rem; margin-top: 2rem; }
 .om-quota { font-size: 0.8rem; color: var(--om-muted); }

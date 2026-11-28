@@ -2,7 +2,7 @@ import os
 import streamlit as st
 from dotenv import load_dotenv
 from rag_engine import OdontoRAG, DOCUMENTS_PATH
-from llm_service import stream_answer, resolve_api_key, PROVIDERS, DEFAULT_GEMINI_MODEL
+from llm_service import stream_answer, resolve_api_key, PROVIDERS, DEFAULT_PROVIDER, DEFAULT_GEMINI_MODEL
 from academic_search_service import AcademicSearchService
 from usage_tracker import get_today_usage
 import time
@@ -98,59 +98,6 @@ with st.sidebar:
                 st.rerun()
         st.divider()
 
-    st.markdown("### 🤖 Inteligência artificial")
-
-    provider = st.radio(
-        "Provedor",
-        options=list(PROVIDERS),
-        format_func=lambda p: {
-            "gemini": "Google Gemini — padrão (gratuito)",
-            "claude": "Anthropic Claude — sua chave",
-            "openai": "OpenAI — sua chave",
-        }[p],
-        help="O Gemini usa a chave do sistema. Para Claude ou OpenAI, cole a sua própria chave abaixo.",
-    )
-    provider_info = PROVIDERS[provider]
-
-    if provider == "openai":
-        model_choice = st.text_input("Modelo", value="", placeholder="nome do modelo, ex.: o da sua conta OpenAI")
-    else:
-        model_options = list(provider_info["models"])
-        default_model = DEFAULT_GEMINI_MODEL if provider == "gemini" else model_options[0]
-        model_choice = st.selectbox(
-            "Modelo",
-            options=model_options,
-            index=model_options.index(default_model),
-            format_func=lambda m: provider_info["models"][m],
-        )
-
-    user_key_input = st.text_input(
-        "Sua chave de API" + (" (opcional)" if provider == "gemini" else ""),
-        value="",
-        type="password",
-        placeholder="Cole sua chave aqui...",
-        key=f"user_key_{provider}",
-        help=f"A chave fica só nesta sessão do navegador e não é salva. Crie uma em {provider_info['key_url']}",
-    )
-    user_key = user_key_input.strip() or None
-
-    if provider == "gemini":
-        if user_key:
-            st.caption("🔑 Usando a sua chave do Gemini nesta sessão.")
-        elif resolve_api_key("gemini"):
-            st.caption("🟢 Usando a chave padrão do sistema.")
-        else:
-            st.warning("Nenhuma chave padrão configurada. Cole a sua acima.")
-    elif not user_key:
-        st.info(f"Cole sua chave da {provider_info['label']} para usar este provedor.")
-    else:
-        st.caption(f"🔑 Usando a sua chave da {provider_info['label']} nesta sessão.")
-
-    # O planejador de busca sempre usa Gemini: só repassa a chave do usuário se ela for do Gemini
-    active_key = user_key if provider == "gemini" else None
-
-    st.divider()
-
     # Monitor de Consumo de Cota Diária
     usage = get_today_usage()
     used_today = usage.get("requests_today", 0)
@@ -207,8 +154,104 @@ with col_head2:
             st.session_state.messages, st.session_state.conversation_id = [], None
             st.rerun()
 
-# Fora das abas, a caixa de pergunta fica fixa no rodapé da página
-chat_query = st.chat_input("Pergunte sobre condutas, técnicas, fármacos, doses ou evidências...")
+# ==============================================================================
+# RODAPÉ FIXO: CAIXA DE PERGUNTA + ONDE PESQUISAR, BASES E IA
+# ==============================================================================
+MODE_LABELS = {"live": "Pesquisa ao vivo", "acervo": "Só meu acervo"}
+REPO_LABELS = {"all": "Todas as bases", "scielo": "SciELO Brasil", "pubmed": "PubMed", "europe_pmc": "Europe PMC"}
+# Nomes curtos nos botões, para os três caberem em uma linha no celular
+MODE_SHORT = {"live": "Ao vivo", "acervo": "Meu acervo"}
+REPO_SHORT = {**REPO_LABELS, "all": "3 bases", "scielo": "SciELO"}
+PROVIDER_LABELS = {
+    "gemini": "Google Gemini — padrão (gratuito)",
+    "claude": "Anthropic Claude — sua chave",
+    "openai": "OpenAI — sua chave",
+}
+
+st.session_state.setdefault("search_mode", "live")
+st.session_state.setdefault("search_repo", "all")
+st.session_state.setdefault("ai_provider", DEFAULT_PROVIDER)
+st.session_state.setdefault("model_gemini", DEFAULT_GEMINI_MODEL)
+# O Streamlit descarta campos que saem da tela; regravar mantém o modelo e a chave de cada IA
+# quando a pessoa troca de provedor. As chaves ficam só nesta sessão e são apagadas ao sair.
+for _provider in PROVIDERS:
+    for _key in (f"user_key_{_provider}", f"model_{_provider}"):
+        if _key in st.session_state:
+            st.session_state[_key] = st.session_state[_key]
+
+with st.bottom:
+    chat_query = st.chat_input(
+        "Pergunte sobre condutas, técnicas, fármacos, doses ou evidências...",
+        submit_mode="disable",
+    )
+    # Trocar uma opção no meio da resposta recarregaria a página e interromperia a IA
+    busy = bool(chat_query)
+
+    with st.container(key="composer_tools", horizontal=True, gap="small"):
+        mode_option = st.session_state.search_mode
+        with st.popover(
+            MODE_SHORT[mode_option],
+            icon=":material/travel_explore:" if mode_option == "live" else ":material/library_books:",
+            key="pop_mode", disabled=busy,
+        ):
+            st.radio(
+                "Onde pesquisar",
+                options=list(MODE_LABELS),
+                format_func=MODE_LABELS.get,
+                captions=[
+                    "PubMed, SciELO e Europe PMC em tempo real, mais o acervo",
+                    "Diretrizes, manuais, livros e artigos salvos",
+                ],
+                key="search_mode",
+            )
+
+        repo_choice = st.session_state.search_repo
+        with st.popover(
+            REPO_SHORT[repo_choice], icon=":material/database:", key="pop_repo",
+            disabled=busy or mode_option != "live",
+            # Dica só quando está bloqueado: com o menu aberto, ela cobriria as opções
+            help=None if mode_option == "live" else "As bases só são usadas na pesquisa ao vivo",
+        ):
+            st.radio("Bases científicas", options=list(REPO_LABELS), format_func=REPO_LABELS.get, key="search_repo")
+
+        provider = st.session_state.ai_provider
+        provider_info = PROVIDERS[provider]
+        current_model = st.session_state.get(f"model_{provider}") or next(iter(provider_info["models"]), "")
+        ai_label = provider_info["models"].get(current_model, current_model or provider_info["label"]).split(" (")[0]
+        needs_key = provider != "gemini" and not (st.session_state.get(f"user_key_{provider}") or "").strip()
+        with st.popover(
+            ai_label, icon=":material/key_off:" if needs_key else ":material/smart_toy:",
+            key="pop_ai", disabled=busy,
+        ):
+            st.radio("Inteligência artificial", options=list(PROVIDERS), format_func=PROVIDER_LABELS.get, key="ai_provider")
+            if provider == "openai":
+                model_choice = st.text_input("Modelo", placeholder="nome do modelo da sua conta OpenAI", key="model_openai")
+            else:
+                model_choice = st.selectbox(
+                    "Modelo",
+                    options=list(provider_info["models"]),
+                    format_func=lambda m: provider_info["models"][m],
+                    key=f"model_{provider}",
+                )
+            user_key = st.text_input(
+                "Sua chave de API" + (" (opcional)" if provider == "gemini" else ""),
+                type="password",
+                placeholder="Cole sua chave aqui...",
+                key=f"user_key_{provider}",
+                help=f"A chave fica só nesta sessão e não é salva. Crie uma em {provider_info['key_url']}",
+            ).strip() or None
+
+            if user_key:
+                st.caption(f"🔑 Usando a sua chave: {provider_info['label']}.")
+            elif provider != "gemini":
+                st.caption(f"⚠️ Cole sua chave para usar: {provider_info['label']}.")
+            elif resolve_api_key("gemini"):
+                st.caption("🟢 Usando a chave padrão do sistema.")
+            else:
+                st.caption("⚠️ Nenhuma chave padrão configurada. Cole a sua acima.")
+
+# O planejador de busca sempre usa Gemini: só repassa a chave do usuário se ela for do Gemini
+active_key = user_key if provider == "gemini" else None
 
 nav_chat, nav_coletor, nav_livros = st.tabs([
     "💬 Consultar",
@@ -229,6 +272,8 @@ def meta_items(msg):
         items.append(msg["intent"])
     if msg.get("model_used"):
         items.append(f"IA: {msg['model_used']}")
+    if msg.get("articles_found"):
+        items.append(f"{msg['articles_found']} artigos analisados")
     if msg.get("timing"):
         items.append(msg["timing"])
     if msg.get("keywords"):
@@ -240,31 +285,6 @@ def meta_items(msg):
 # ABA 1: CONSULTAR
 # ==============================================================================
 with nav_chat:
-    col_mode, col_settings = st.columns([3, 2], vertical_alignment="bottom")
-    with col_mode:
-        mode_option = st.segmented_control(
-            "Onde pesquisar",
-            options=["live", "acervo"],
-            format_func=lambda v: "🌐 Pesquisa ao vivo + Compêndio" if v == "live" else "📚 Só meu acervo",
-            default="live",
-            help="Ao vivo: busca em tempo real no PubMed, SciELO e Europe PMC e combina com o Compêndio Clínico. "
-                 "Só meu acervo: usa apenas o Compêndio, livros em PDF e artigos que você salvou.",
-        ) or "live"
-    with col_settings:
-        with st.popover("⚙️ Bases científicas", use_container_width=True):
-            repo_choice = st.radio(
-                "Bases científicas (modo ao vivo)",
-                options=["all", "scielo", "pubmed", "europe_pmc"],
-                format_func=lambda v: {
-                    "all": "Todas (PubMed, SciELO, Europe PMC)",
-                    "scielo": "🇧🇷 SciELO Brasil",
-                    "pubmed": "🇺🇸 PubMed",
-                    "europe_pmc": "🇪🇺 Europe PMC",
-                }[v],
-                disabled=mode_option != "live",
-            )
-            st.caption(f"IA ativa: **{provider_info['label']}** · `{model_choice or '—'}` (troque na barra lateral)")
-
     if not st.session_state.messages:
         ui.render_hero()
 
@@ -301,7 +321,7 @@ with nav_chat:
 
         with st.chat_message("assistant", avatar="🦷"):
             history = history_for_llm()
-            mode_label = "Pesquisa ao vivo" if mode_option == "live" else "Só meu acervo"
+            mode_label = MODE_LABELS[mode_option]
             status_label = "Pesquisando na literatura..." if mode_option == "live" else "Pesquisando no seu acervo..."
 
             with st.status(status_label, expanded=False) as status:
@@ -344,15 +364,15 @@ with nav_chat:
                 "keywords": search.get("keywords"),
                 "intent": search.get("intent"),
                 "mode": mode_label,
+                "articles_found": search.get("articles_found"),
                 "model_used": meta.get("model_used"),
                 "timing": "⚡ resposta em cache" if meta.get("cached") else
                           f"⏱ busca {search['seconds']:.0f} s · resposta {time.time() - t_answer:.0f} s",
             }
-            ui.render_answer(new_msg["content"], key=f"h{len(st.session_state.messages)}", sources=sources_found)
-            ui.render_meta(meta_items(new_msg))
-            ui.render_sources(sources_found)
             st.session_state.messages.append(new_msg)
             persist(new_msg)
+            # Redesenha a partir do histórico: libera os controles do rodapé e atualiza "Suas conversas"
+            st.rerun()
 
     ui.render_disclaimer()
 

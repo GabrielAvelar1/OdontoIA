@@ -96,6 +96,9 @@ def logout() -> None:
     _queue_cookie("", 0)
     for key in ("user", "conversation_id"):
         st.session_state.pop(key, None)
+    # Em computador compartilhado, a próxima pessoa não pode herdar as chaves de API digitadas
+    for key in [k for k in st.session_state if str(k).startswith("user_key_")]:
+        del st.session_state[key]
     st.session_state.messages = []
 
 
