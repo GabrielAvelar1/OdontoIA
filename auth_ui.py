@@ -17,12 +17,15 @@ def _queue_cookie(value: str, max_age: int) -> None:
 
 
 def _flush_cookie() -> None:
+    # O espaço existe mesmo sem cookie: se ele sumisse, o resto da página mudaria de posição, e as abas
+    # antigas ficariam embaixo da pergunta até a resposta terminar
+    slot = st.container()
     pending = st.session_state.pop("_cookie_pending", None)
     if not pending:
         return
     value, max_age = pending
     # Código aleatório (letras, números, - e _): não precisa de escape. Secure só em HTTPS.
-    st.html(
+    slot.html(
         "<script>document.cookie = '" + COOKIE_NAME + "=" + value + "; Max-Age=" + str(max_age)
         + "; Path=/; SameSite=Lax' + (location.protocol === 'https:' ? '; Secure' : '');</script>",
         unsafe_allow_javascript=True,

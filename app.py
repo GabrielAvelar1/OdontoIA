@@ -75,7 +75,7 @@ if "search_results" not in st.session_state:
 # Vem antes da barra lateral para `busy` travar também os botões dela; st.bottom mantém a caixa no rodapé
 with st.bottom:
     chat_query = st.chat_input(
-        "Faça uma pergunta ou cole uma questão de prova...",
+        "Faça uma pergunta...",
         submit_mode="disable",
     )
     # Qualquer clique no meio da resposta recarregaria a página e interromperia a IA

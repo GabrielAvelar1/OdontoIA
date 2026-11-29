@@ -114,6 +114,17 @@ class AppTests(unittest.TestCase):
         self.assertTrue(self.saved[-1]["weaker_model"])
         self.store.assert_not_called()
 
+    def test_salvar_o_cookie_nao_muda_as_abas_de_lugar(self):
+        # Se a posição muda, as abas antigas aparecem embaixo da pergunta até a resposta terminar
+        def tabs_position():
+            self.app.run()
+            return next(i for i, block in self.app.main.children.items() if block.type == "tab_container")
+
+        self.app.session_state["_cookie_pending"] = ("codigo", 10)
+        after_login = tabs_position()
+        self.assertNotIn("_cookie_pending", self.app.session_state)
+        self.assertEqual(after_login, tabs_position())
+
     def test_sair_apaga_as_chaves(self):
         self.type_key("gemini")
         self.type_key("claude")
