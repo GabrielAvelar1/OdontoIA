@@ -1,7 +1,6 @@
 import os
 from typing import List, Dict, Any, Optional, Iterator
 from dotenv import load_dotenv
-from usage_tracker import increment_usage
 
 load_dotenv()
 
@@ -41,10 +40,46 @@ PROVIDERS: Dict[str, Dict[str, Any]] = {
         "models": {},  # preenchido a partir de claude_provider
         "key_url": "https://console.anthropic.com/settings/keys",
     },
+    # As IAs abaixo usam a API no formato da OpenAI; base_url é o endereço oficial de cada uma
     "openai": {
-        "label": "OpenAI",
-        "models": {},  # nome do modelo digitado pelo usuário
+        "label": "ChatGPT (OpenAI)",
+        "models": {
+            "gpt-6.2-sol": "GPT-6.2 Sol (equilibrado)",
+            "gpt-6.2-astra": "GPT-6.2 Astra (mais capaz, mais caro)",
+            "gpt-6-luna": "GPT-6 Luna (mais barato)",
+        },
         "key_url": "https://platform.openai.com/api-keys",
+        "base_url": "https://api.openai.com/v1",
+    },
+    "xai": {
+        "label": "Grok (xAI)",
+        "models": {"grok-4.7": "Grok 4.7"},
+        "key_url": "https://console.x.ai/team/default/api-keys",
+        "base_url": "https://api.x.ai/v1",
+    },
+    "deepseek": {
+        "label": "DeepSeek",
+        "models": {
+            "deepseek-v4-pro": "DeepSeek V4 Pro (mais capaz)",
+            "deepseek-flash": "DeepSeek Flash (mais barato e rápido)",
+        },
+        "key_url": "https://platform.deepseek.com/api_keys",
+        "base_url": "https://api.deepseek.com",
+    },
+    "mistral": {
+        "label": "Mistral",
+        "models": {
+            "mistral-large-4-0": "Mistral Large 4 (mais capaz)",
+            "mistral-small-latest": "Mistral Small (mais barato e rápido)",
+        },
+        "key_url": "https://console.mistral.ai/api-keys",
+        "base_url": "https://api.mistral.ai/v1",
+    },
+    "openrouter": {
+        "label": "OpenRouter (várias IAs)",
+        "models": {"openrouter/auto": "Escolha automática"},
+        "key_url": "https://openrouter.ai/keys",
+        "base_url": "https://openrouter.ai/api/v1",
     },
 }
 
@@ -212,7 +247,7 @@ def _missing_key_answer(provider: str) -> str:
     info = PROVIDERS.get(provider, {})
     return (
         f"⚠️ **Falta a chave de API do {info.get('label', provider)}.**\n\n"
-        f"Cole sua chave no menu de IA, abaixo da pergunta (crie uma em {info.get('key_url', 'site do provedor')})."
+        f"Cole sua chave no menu de IA, abaixo da pergunta, ou [crie uma chave aqui]({info.get('key_url', '')})."
     )
 
 
@@ -257,31 +292,70 @@ def _stream_gemini(user_prompt: str, key: str, model_name: Optional[str], meta: 
     )
 
 
-def _stream_openai(user_prompt: str, key: str, model_name: Optional[str], meta: Dict[str, Any]) -> Iterator[str]:
+def _stream_openai_compatible(
+    provider: str, user_prompt: str, key: str, model_name: Optional[str], meta: Dict[str, Any]
+) -> Iterator[str]:
+    """ChatGPT e as demais IAs com API no formato da OpenAI. As mensagens de erro não repetem o texto
+    do provedor, que pode conter parte da chave e seria salvo no histórico."""
+    info = PROVIDERS[provider]
+    label = info["label"]
     try:
-        from openai import OpenAI
+        import openai
     except ImportError:
         yield "❌ O pacote `openai` não está instalado."
         return
-    model = (model_name or "").strip()
-    if not model:
-        yield "⚠️ Digite o nome do modelo da OpenAI no menu de IA, abaixo da pergunta."
-        return
+    model = (model_name or "").strip() or next(iter(info["models"]))
+    started, finish = False, None
     try:
-        client = OpenAI(api_key=key)
+        client = openai.OpenAI(api_key=key, base_url=info["base_url"])
         stream = client.chat.completions.create(
             model=model,
             messages=[{"role": "system", "content": ODONTO_SYSTEM_PROMPT}, {"role": "user", "content": user_prompt}],
             stream=True,
         )
         for chunk in stream:
-            delta = chunk.choices[0].delta.content if chunk.choices else None
-            if delta:
-                meta["model_used"] = model
+            if not chunk.choices:
+                continue
+            finish = chunk.choices[0].finish_reason or finish
+            delta = chunk.choices[0].delta.content if chunk.choices[0].delta else None
+            if isinstance(delta, str) and delta:
+                started = True
+                # A OpenRouter informa qual IA respondeu de fato
+                meta["model_used"] = getattr(chunk, "model", None) or model
                 yield delta
     except Exception as e:
-        meta["error"] = str(e)
-        yield f"❌ Erro da OpenAI: `{e}`"
+        meta["error"] = type(e).__name__
+        status = getattr(e, "status_code", None)
+        if started:
+            yield f"\n\n⚠️ A resposta foi interrompida por uma falha de {label}."
+        elif isinstance(e, (openai.AuthenticationError, UnicodeError)) or (
+            status == 400 and "api key" in str(getattr(e, "body", "")).lower()
+        ):
+            # A xAI responde 400, e não 401, quando a chave é inválida
+            yield f"❌ Chave inválida para {label}. [Confira ou crie uma chave]({info['key_url']})."
+        elif isinstance(e, openai.PermissionDeniedError):
+            yield f"❌ Esta chave de {label} não tem permissão para usar o modelo `{model}`."
+        elif isinstance(e, openai.NotFoundError):
+            yield f"❌ {label} não encontrou o modelo `{model}`. Escolha outro no menu de IA."
+        elif isinstance(e, openai.RateLimitError) or status == 402:
+            yield f"❌ O limite ou os créditos desta chave de {label} acabaram. Confira sua conta ou aguarde um pouco."
+        elif isinstance(e, openai.APIConnectionError):
+            yield f"❌ Não foi possível conectar a {label}. Tente de novo em instantes."
+        elif status:
+            yield f"❌ {label} recusou o pedido (erro {status}). Confira o modelo escolhido ou tente outro."
+        else:
+            yield f"❌ Erro inesperado ao usar {label} ({type(e).__name__})."
+        return
+
+    if finish == "length":
+        meta["error"] = "length"
+        yield "\n\n⚠️ A resposta atingiu o limite de tamanho e foi cortada."
+    elif finish == "content_filter":
+        meta["error"] = "content_filter"
+        yield "\n\n⚠️ O modelo recusou responder a esta pergunta."
+    elif not started:
+        meta["error"] = "empty"
+        yield f"❌ {label} não enviou nenhuma resposta. Tente de novo ou escolha outro modelo."
 
 
 def stream_answer(
@@ -292,10 +366,12 @@ def stream_answer(
     model_name: Optional[str] = None,
     meta: Optional[Dict[str, Any]] = None,
     provider: str = DEFAULT_PROVIDER,
+    quota: Any = None,
 ) -> Iterator[str]:
     """
     Gera a resposta em streaming (o texto aparece enquanto é escrito) no provedor escolhido.
-    Gemini usa a chave do sistema quando o usuário não informa a dele; Claude e OpenAI exigem a chave do usuário.
+    Gemini usa a chave do sistema quando o usuário não informa a dele; as outras IAs exigem a chave do usuário.
+    `quota` (usage_tracker.Quota) controla o uso da chave do sistema.
     `meta` recebe o modelo usado ou o erro final.
     """
     meta = meta if meta is not None else {}
@@ -314,6 +390,9 @@ def stream_answer(
         yield _missing_key_answer(provider)
         return
 
+    if provider == "gemini" and not (api_key or "").strip() and quota:
+        quota.allow()
+
     user_prompt = build_user_prompt(query, context_chunks, history)
 
     if provider == "gemini":
@@ -323,18 +402,13 @@ def stream_answer(
             yield "❌ O pacote `anthropic` não está instalado neste servidor."
             return
         stream = stream_claude(ODONTO_SYSTEM_PROMPT, user_prompt, key, model_name or "claude-opus-5-5", meta)
-    elif provider == "openai":
-        stream = _stream_openai(user_prompt, key, model_name, meta)
+    elif "base_url" in PROVIDERS.get(provider, {}):
+        stream = _stream_openai_compatible(provider, user_prompt, key, model_name, meta)
     else:
         yield f"Provedor '{provider}' não suportado."
         return
 
-    counted = False
-    for text in stream:
-        if not counted and meta.get("model_used") and provider == "gemini" and not api_key:
-            increment_usage()  # a cota monitorada é a da chave padrão do sistema
-            counted = True
-        yield text
+    yield from stream
 
 
 def generate_answer(
@@ -344,8 +418,9 @@ def generate_answer(
     api_key: Optional[str] = None,
     model_name: Optional[str] = None,
     history: Optional[List[Dict[str, Any]]] = None,
+    quota: Any = None,
 ) -> Dict[str, Any]:
     """Versão sem streaming (retorna a resposta inteira)."""
     meta: Dict[str, Any] = {}
-    answer = "".join(stream_answer(query, context_chunks, history, api_key, model_name, meta, provider))
+    answer = "".join(stream_answer(query, context_chunks, history, api_key, model_name, meta, provider, quota))
     return {"answer": answer, "sources": context_chunks, "model_used": meta.get("model_used")}

@@ -55,7 +55,7 @@ create table if not exists public.om_saved_articles (
   criado_em timestamptz not null default now()
 );
 
--- Contador diário de uso da chave padrão do sistema
+-- Contador diário de uso da chave padrão do sistema (todas as pessoas)
 create table if not exists public.om_usage (
   dia date primary key,
   requisicoes integer not null default 0
@@ -71,6 +71,49 @@ as $$
   values ((now() at time zone 'America/Sao_Paulo')::date, 1)
   on conflict (dia) do update set requisicoes = public.om_usage.requisicoes + 1
   returning requisicoes;
+$$;
+
+-- Uso da chave padrão por pessoa. O dia segue o horário do Pacífico, quando o Google zera a cota.
+create table if not exists public.om_user_usage (
+  user_id uuid not null references auth.users (id) on delete cascade,
+  dia date not null,
+  requisicoes integer not null default 0,
+  primary key (user_id, dia)
+);
+
+-- Confere os limites e reserva 1 uso. A trava na linha do dia faz perguntas simultâneas esperarem
+-- a vez, para duas não usarem a última vaga. Limite nulo = sem limite (administrador e avaliação).
+create or replace function public.om_reserve_usage(p_user uuid, p_user_limit integer, p_global_limit integer)
+returns text
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  hoje date := (now() at time zone 'America/Los_Angeles')::date;
+  total integer;
+  da_pessoa integer;
+begin
+  insert into public.om_usage (dia, requisicoes) values (hoje, 0) on conflict (dia) do nothing;
+  select requisicoes into total from public.om_usage where dia = hoje for update;
+
+  if p_user is not null then
+    select requisicoes into da_pessoa from public.om_user_usage where user_id = p_user and dia = hoje;
+    if coalesce(da_pessoa, 0) >= p_user_limit then
+      return 'usuario';
+    end if;
+  end if;
+  if total >= p_global_limit then
+    return 'geral';
+  end if;
+
+  update public.om_usage set requisicoes = requisicoes + 1 where dia = hoje;
+  if p_user is not null then
+    insert into public.om_user_usage (user_id, dia, requisicoes) values (p_user, hoje, 1)
+    on conflict (user_id, dia) do update set requisicoes = public.om_user_usage.requisicoes + 1;
+  end if;
+  return 'ok';
+end;
 $$;
 
 -- Cria o perfil quando alguém se cadastra
@@ -115,6 +158,7 @@ alter table public.om_messages enable row level security;
 alter table public.om_chunks enable row level security;
 alter table public.om_saved_articles enable row level security;
 alter table public.om_usage enable row level security;
+alter table public.om_user_usage enable row level security;
 alter table public.om_sessions enable row level security;
 
 drop policy if exists "perfil: dono lê" on public.om_profiles;
@@ -131,5 +175,10 @@ create policy "mensagens: dono gerencia" on public.om_messages
   for all to authenticated
   using ((select auth.uid()) = user_id) with check ((select auth.uid()) = user_id);
 
+-- Versões antigas do site usavam om_increment_usage; a atual usa om_reserve_usage
 revoke all on function public.om_increment_usage() from public, anon, authenticated;
+revoke all on function public.om_reserve_usage(uuid, integer, integer) from public, anon, authenticated;
+grant execute on function public.om_reserve_usage(uuid, integer, integer) to service_role;
+revoke all on table public.om_user_usage from public, anon, authenticated;
+grant select on table public.om_user_usage to service_role;
 revoke all on function public.om_handle_new_user() from public, anon, authenticated;

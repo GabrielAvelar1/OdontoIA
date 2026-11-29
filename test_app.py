@@ -6,6 +6,8 @@ from unittest.mock import MagicMock, patch
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
+from llm_service import PROVIDERS
+
 APP = Path(__file__).with_name("app.py")
 USER = {"id": "u1", "email": "teste@example.test", "nome": "Teste", "is_admin": False}
 
@@ -19,6 +21,7 @@ class AppTests(unittest.TestCase):
             "articles_found": 0, "seconds": 1.0, "cached": False,
         })
         self.stream = MagicMock(side_effect=lambda **kw: iter(["resposta"]))
+        self.reserve = MagicMock(return_value="ok")
         self.popover = MagicMock(wraps=st.popover)
         rag = MagicMock()
         rag.get_stats.return_value = {"total_chunks": 0, "total_files": 0, "total_articles": 0, "files": []}
@@ -30,7 +33,8 @@ class AppTests(unittest.TestCase):
             "supabase_store.resolve_session": lambda token: None,
             "supabase_store.get_profile": lambda user_id: USER,
             "supabase_store.delete_session": lambda token: None,
-            "supabase_store.usage_today": lambda: 0,
+            "supabase_store.usage_today": lambda *args: 0,
+            "supabase_store.reserve_usage": self.reserve,
             "supabase_store.list_conversations": lambda user_id: [],
             "supabase_store.create_conversation": lambda user_id, title: "c1",
             "supabase_store.add_message": lambda user_id, conv_id, msg: self.saved.append(msg),
@@ -53,15 +57,41 @@ class AppTests(unittest.TestCase):
         self.assertFalse(self.app.exception)
 
     def type_key(self, provider):
-        self.app.radio(key="ai_provider").set_value(provider).run()
+        self.app.selectbox(key="ai_provider").set_value(provider).run()
         self.app.text_input(key=f"user_key_{provider}").set_value(f"chave-{provider}").run()
 
     def test_so_a_chave_do_gemini_vai_para_a_busca(self):
-        for provider, search_key in (("claude", None), ("gemini", "chave-gemini")):
+        for provider, search_key in (("claude", None), ("openai", None), ("gemini", "chave-gemini")):
             self.type_key(provider)
             self.app.chat_input[0].set_value("pergunta").run()
             self.assertEqual(self.search.call_args.args[4], search_key)
             self.assertEqual(self.stream.call_args.kwargs["api_key"], f"chave-{provider}")
+
+    def test_cada_ia_tem_modelos_e_link_da_propria_chave(self):
+        for provider, info in PROVIDERS.items():
+            self.app.selectbox(key="ai_provider").set_value(provider).run()
+            self.assertFalse(self.app.exception)
+            self.assertIn(self.app.selectbox(key=f"model_{provider}").value, info["models"])
+            self.assertEqual([link.proto.url for link in self.app.get("link_button")], [info["key_url"]])
+
+    def test_sem_usos_gratuitos_avisa_e_nao_mostra_resposta(self):
+        self.search.side_effect = lambda *args: args[-1].allow()
+        self.reserve.return_value = "usuario"
+        self.app.chat_input[0].set_value("pergunta").run()
+        self.assertFalse(self.app.exception)
+        self.assertTrue(self.saved[1]["content"].startswith("⚠️ Você atingiu o limite"))
+        self.stream.assert_not_called()
+
+    def test_limite_atingido_so_na_hora_da_resposta_tambem_avisa(self):
+        # Busca em cache: a primeira chamada à IA é a da resposta
+        def stream(**kw):
+            kw["quota"].allow()
+            yield "não deveria aparecer"
+
+        self.stream.side_effect = stream
+        self.reserve.return_value = "geral"
+        self.app.chat_input[0].set_value("pergunta").run()
+        self.assertTrue(self.saved[1]["content"].startswith("⚠️ A chave gratuita do site"))
 
     def test_sair_apaga_as_chaves(self):
         self.type_key("gemini")
@@ -70,7 +100,7 @@ class AppTests(unittest.TestCase):
         self.app.session_state["user"] = dict(USER)
         self.app.run()
         for provider in ("claude", "gemini"):
-            self.app.radio(key="ai_provider").set_value(provider).run()
+            self.app.selectbox(key="ai_provider").set_value(provider).run()
             self.assertFalse(self.app.text_input(key=f"user_key_{provider}").value)
 
     def test_falha_libera_controles_e_salva_pergunta_com_resposta(self):

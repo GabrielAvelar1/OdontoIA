@@ -6,8 +6,8 @@ import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Dict, Any, Optional
-from evidence import classify as classify_evidence, ranking_bonus
+from typing import List, Dict, Any, Optional, Set
+from evidence import classify as classify_evidence, in_retracted, is_retracted, normalize_doi, ranking_bonus
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -180,7 +180,8 @@ class AcademicSearchService:
         self,
         question: str,
         api_key: Optional[str] = None,
-        history: Optional[List[Dict[str, Any]]] = None
+        history: Optional[List[Dict[str, Any]]] = None,
+        quota: Any = None
     ) -> Dict[str, str]:
         """
         Planejador de Busca Científica:
@@ -210,6 +211,9 @@ class AcademicSearchService:
                     key = str(st.secrets["GEMINI_API_KEY"]).strip()
             except Exception:
                 pass
+        # Sem usos da chave padrão, planeja por regras (ou interrompe, se a resposta também depender dela)
+        if key and not api_key and quota and not quota.allow():
+            key = ""
 
         history_text = ""
         if history:
@@ -323,7 +327,8 @@ Responda um JSON com os campos:
         for pass_term in search_passes:
             params = {
                 "db": "pubmed",
-                "term": pass_term,
+                # Exclui retratados já na busca, para não ocuparem o lugar de artigos válidos
+                "term": f"({pass_term}) NOT (retracted publication[pt] OR retraction notice[pt])",
                 "retmode": "json",
                 "retmax": str(max_results),
                 "sort": "relevance"  # Ordenação por Melhor Correspondência Semântica (Best Match)
@@ -432,7 +437,7 @@ Responda um JSON com os campos:
         articles = []
         for epmc_query in epmc_passes:
             params = {
-                "query": epmc_query,
+                "query": f'({epmc_query}) NOT PUB_TYPE:"Retracted Publication" NOT PUB_TYPE:"Retraction of Publication"',
                 "format": "json",
                 "pageSize": str(max_results),
                 "resultType": "core"
@@ -512,7 +517,7 @@ Responda um JSON com os campos:
         for p in passes:
             params = {
                 "search": p["search"],
-                "filter": p["filter"],
+                "filter": p["filter"] + ",is_retracted:false",
                 "per-page": str(max_results + 2),
                 "sort": "relevance_score:desc"
             }
@@ -557,7 +562,8 @@ Responda um JSON com os campos:
                             "doi": doi,
                             "url": url_art,
                             "abstract": abstract or f"Artigo científico brasileiro intitulado: {title}, publicado em {journal_name} ({year}).",
-                            "has_full_text": True
+                            "has_full_text": True,
+                            "is_retracted": bool(work.get("is_retracted")),
                         })
                         if len(articles) >= max_results:
                             break
@@ -578,13 +584,14 @@ Responda um JSON com os campos:
         max_per_source: int = 2,
         study_type: str = "all_evidence",
         api_key: Optional[str] = None,
-        plan: Optional[Dict[str, str]] = None
+        plan: Optional[Dict[str, str]] = None,
+        quota: Any = None
     ) -> List[Dict[str, Any]]:
         """
         Executa busca em paralelo nas 3 bases (PubMed, Europe PMC, SciELO).
         Recebe `plan` já pronto para não chamar o planejador duas vezes.
         """
-        plan = plan or self.build_search_plan(query, api_key=api_key)
+        plan = plan or self.build_search_plan(query, api_key=api_key, quota=quota)
         en_query = plan["en_broad"]
         pt_clean = plan["pt_clean"]
         intent = plan["intent"]
@@ -610,6 +617,10 @@ Responda um JSON com os campos:
                 except Exception as err:
                     print(f"Erro na busca: {err}")
 
+        # Uma base pode marcar a retratação antes da outra: confere também entre bases
+        retracted = self.find_retracted(all_articles)
+        all_articles = [a for a in all_articles if not in_retracted(a, retracted) and not is_retracted(a)]
+
         for art in all_articles:
             rank, label = classify_evidence(art.get("pubtypes", []), art.get("journal", ""), art.get("title", ""))
             art["evidence_rank"], art["evidence_level"] = rank, label
@@ -624,6 +635,47 @@ Responda um JSON com os campos:
                 unique_articles.append(art)
 
         return unique_articles
+
+    def find_retracted(self, articles: List[Dict[str, Any]]) -> Set[str]:
+        """
+        PMIDs e DOIs dos artigos da lista que foram retratados, segundo o PubMed e a OpenAlex.
+        Se uma base falhar, vale o que a outra informou.
+        """
+        pmids = sorted({str(a["pmid"]) for a in articles if str(a.get("pmid") or "").isdigit()})
+        # Vírgula e | separam filtros na OpenAlex; um DOI com eles quebraria a consulta inteira
+        dois = sorted({d for d in (normalize_doi(a.get("doi")) for a in articles) if d and not re.search(r"[,|]", d)})
+
+        def get_json(url: str) -> Dict[str, Any]:
+            req = urllib.request.Request(url, headers={"User-Agent": "OdontoMind-TCC/2.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                return json.loads(resp.read().decode())
+
+        def check_pubmed(batch: List[str]) -> List[str]:
+            term = "retracted publication[pt] AND (" + " OR ".join(f"{p}[uid]" for p in batch) + ")"
+            params = {"db": "pubmed", "term": term, "retmode": "json", "retmax": str(len(batch))}
+            return get_json(f"{self.pubmed_base}/esearch.fcgi?{urllib.parse.urlencode(params)}")["esearchresult"]["idlist"]
+
+        def check_openalex(batch: List[str]) -> List[str]:
+            params = {"filter": f"is_retracted:true,doi:{'|'.join(batch)}", "select": "doi", "per-page": str(len(batch))}
+            works = get_json(f"{self.openalex_base}?{urllib.parse.urlencode(params)}")["results"]
+            return [normalize_doi(w.get("doi")) for w in works]
+
+        jobs = [(check_pubmed, pmids[i:i + 50]) for i in range(0, len(pmids), 50)]
+        jobs += [(check_openalex, dois[i:i + 50]) for i in range(0, len(dois), 50)]
+        found: Set[str] = set()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            for future in [executor.submit(check, batch) for check, batch in jobs]:
+                try:
+                    found.update(future.result())
+                except Exception as e:
+                    print(f"Aviso: não foi possível conferir retratações em uma das bases: {e}")
+
+        # O mesmo artigo pode ter só PMID em uma base e só DOI em outra: guarda os dois
+        for art in articles:
+            if in_retracted(art, found) or is_retracted(art):
+                found.update({str(art.get("pmid") or ""), normalize_doi(art.get("doi"))})
+        found.discard("")
+        return found
 
     # -------------------------------------------------------------
     # 5. EXTRAÇÃO DE CHUNKS E RERANKING CLÍNICO DE ARTIGO COMPLETO
@@ -805,7 +857,8 @@ Responda um JSON com os campos:
         max_articles: int = 5,
         local_rag: Optional[Any] = None,
         history: Optional[List[Dict[str, Any]]] = None,
-        max_chunks: int = 8
+        max_chunks: int = 8,
+        quota: Any = None
     ) -> Dict[str, Any]:
         """
         RAG Híbrido:
@@ -814,7 +867,7 @@ Responda um JSON com os campos:
         3. Filtra os artigos pela aderência à pergunta e baixa o conteúdo deles em paralelo.
         4. Junta trechos dos artigos e do Compêndio local e mantém só os mais relevantes para o núcleo da pergunta.
         """
-        plan = self.build_search_plan(question, api_key=api_key, history=history)
+        plan = self.build_search_plan(question, api_key=api_key, history=history, quota=quota)
         core_question = plan.get("core_question") or question
         en_keywords = plan["en_broad"]
         pt_keywords = plan["pt_clean"]

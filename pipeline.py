@@ -46,8 +46,10 @@ def search(
     api_key: Optional[str],
     rag: Any,
     academic: Any,
+    quota: Any = None,
 ) -> Dict[str, Any]:
-    """Busca as fontes da pergunta. mode = 'live' (bases ao vivo + acervo) ou 'acervo' (só acervo local)."""
+    """Busca as fontes da pergunta. mode = 'live' (bases ao vivo + acervo) ou 'acervo' (só acervo local).
+    `quota` (usage_tracker.Quota) controla o uso da chave padrão no planejador."""
     key = (question.strip().lower(), mode, source_filter, _history_key(history))
     cached = _get(_search_cache, key)
     if cached:
@@ -57,7 +59,7 @@ def search(
     if mode == "live":
         data = academic.live_multi_search_and_prepare_context(
             question=question, source_filter=source_filter, api_key=api_key,
-            max_articles=5, local_rag=rag, history=history,
+            max_articles=5, local_rag=rag, history=history, quota=quota,
         )
         chunks = data.get("chunks", []) or rag.search_relevant_excerpts(question, top_k=4)
         result = {
@@ -67,7 +69,7 @@ def search(
             "articles_found": len(data.get("articles", [])),
         }
     else:
-        plan = academic.build_search_plan(question, api_key=api_key, history=history)
+        plan = academic.build_search_plan(question, api_key=api_key, history=history, quota=quota)
         chunks = rag.search_relevant_excerpts(
             f"{plan.get('core_question') or question} {plan['pt_clean']}",
             top_k=6,
@@ -80,7 +82,8 @@ def search(
             "articles_found": 0,
         }
     result["seconds"] = round(time.time() - start, 1)
-    if result["chunks"]:
+    # Busca feita sem o planejador (sem cota) é mais fraca: não vai para o cache de todos
+    if result["chunks"] and not (quota and quota.denied):
         _put(_search_cache, key, {k: v for k, v in result.items() if k != "seconds"})
     return {**result, "cached": False}
 

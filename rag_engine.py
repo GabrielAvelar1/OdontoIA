@@ -2,12 +2,13 @@ import os
 import re
 import json
 import unicodedata
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Set
 from pypdf import PdfReader
 import chromadb
 from chromadb.utils import embedding_functions
 from create_sample_library import generate_sample_pdf, PDF_FILENAME
 import supabase_store
+from evidence import in_retracted
 
 # Configurações do Banco Vetorial Local (ChromaDB)
 CHROMA_DATA_PATH = os.path.join(os.path.dirname(__file__), "chroma_db")
@@ -76,6 +77,7 @@ class OdontoRAG:
         else:
             self.chroma_client = chromadb.PersistentClient(path=CHROMA_DATA_PATH)
             self.collection = self._open_chroma_collection()
+        self.retracted: Set[str] = set()  # PMIDs e DOIs do acervo que foram retratados
         self.ensure_seed_library()
 
     def _open_chroma_collection(self):
@@ -366,8 +368,12 @@ class OdontoRAG:
             elif meta.get("source") == PDF_FILENAME:
                 hybrid[i] *= 0.8
         candidates = []
-        for i in np.argsort(-hybrid)[:top_k]:
+        for i in np.argsort(-hybrid):
+            if len(candidates) == top_k:
+                break
             meta = corpus["metas"][i] or {}
+            if in_retracted(meta, self.retracted):
+                continue
             candidates.append({
                 "text": corpus["docs"][i],
                 "source": meta.get("source", "Desconhecido"),
@@ -387,6 +393,15 @@ class OdontoRAG:
                 "hybrid_score": float(hybrid[i]),
             })
         return candidates
+
+    def refresh_retracted(self, academic: Any) -> None:
+        """Confere se algum artigo do acervo foi retratado. Ele some das buscas, mas nada é apagado."""
+        unique = {}
+        for meta in self._load_corpus()["metas"]:
+            if meta and meta.get("doc_type") == "article":
+                unique[(meta.get("pmid"), meta.get("doi"))] = meta
+        # Soma ao que já se sabia: uma falha de rede não pode devolver um retratado às buscas
+        self.retracted |= academic.find_retracted(list(unique.values()))
 
     def get_stats(self) -> Dict[str, Any]:
         """Retorna estatísticas sobre o acervo indexado."""

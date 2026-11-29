@@ -20,7 +20,7 @@ PAGE = 1000
 _admin_client = None
 
 
-def _setting(*names: str) -> str:
+def setting(*names: str) -> str:
     for name in names:
         value = os.getenv(name, "").strip()
         if value:
@@ -37,9 +37,9 @@ def _setting(*names: str) -> str:
 
 def settings() -> Dict[str, str]:
     return {
-        "url": _setting("SUPABASE_URL"),
-        "secret": _setting("SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY"),
-        "publishable": _setting("SUPABASE_PUBLISHABLE_KEY", "SUPABASE_ANON_KEY"),
+        "url": setting("SUPABASE_URL"),
+        "secret": setting("SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY"),
+        "publishable": setting("SUPABASE_PUBLISHABLE_KEY", "SUPABASE_ANON_KEY"),
     }
 
 
@@ -164,16 +164,20 @@ def clear_saved_articles() -> None:
     admin().table("om_saved_articles").delete().neq("id", "").execute()
 
 
-def increment_usage() -> int:
-    res = admin().rpc("om_increment_usage").execute()
-    return int(res.data or 0)
+def reserve_usage(user_id: Optional[str], user_limit: Optional[int], global_limit: Optional[int]) -> str:
+    """Confere os limites e soma 1 uso em uma única operação (None = sem limite)."""
+    res = admin().rpc("om_reserve_usage", {
+        "p_user": user_id, "p_user_limit": user_limit, "p_global_limit": global_limit,
+    }).execute()
+    return str(res.data)
 
 
-def usage_today() -> int:
-    import datetime as dt
-    from zoneinfo import ZoneInfo
-    today = dt.datetime.now(ZoneInfo("America/Sao_Paulo")).date().isoformat()
-    rows = admin().table("om_usage").select("requisicoes").eq("dia", today).execute().data or []
+def usage_today(day: str, user_id: Optional[str] = None) -> int:
+    """Usos da chave padrão no dia: os da pessoa ou, sem user_id, os de todo o site."""
+    query = admin().table("om_user_usage" if user_id else "om_usage").select("requisicoes").eq("dia", day)
+    if user_id:
+        query = query.eq("user_id", user_id)
+    rows = query.execute().data or []
     return int(rows[0]["requisicoes"]) if rows else 0
 
 

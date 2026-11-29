@@ -5,7 +5,7 @@ Classificação do nível de evidência de um artigo a partir do TIPO DE PUBLICA
 rank 1 = evidência mais forte ... rank 6 = mais fraca; 0 = não classificado.
 """
 import re
-from typing import Iterable, Tuple
+from typing import Any, Dict, Iterable, Set, Tuple
 
 LEVELS = {
     1: "Diretriz / Revisão sistemática",
@@ -40,6 +40,29 @@ _TITLE_RULES = [
     (6, r"case report|relato de caso"),
     (5, r"\breview\b|revis[aã]o de literatura|revis[aã]o narrativa"),
 ]
+
+
+# "Retraction:" só com dois-pontos: em odontologia, "retraction" também é afastar a gengiva ou mover dentes
+_RETRACTED_TITLE = r"^\W*(retracted|retraction|artigo retratado|retratado|retrata[cç][aã]o)( article| paper| notice| note)?\s*[:\]]"
+
+
+def is_retracted(article: Dict[str, Any]) -> bool:
+    """Artigo retratado (invalidado por erro ou fraude) ou aviso de retratação, segundo a base ou o título."""
+    types = " | ".join(t.lower() for t in article.get("pubtypes") or [] if t)
+    return (
+        bool(article.get("is_retracted"))
+        or bool(re.search(r"retracted publication|retraction of publication|retraction notice", types))
+        or bool(re.match(_RETRACTED_TITLE, (article.get("title") or "").lower()))
+    )
+
+
+def normalize_doi(doi: Any) -> str:
+    return re.sub(r"^https?://(dx\.)?doi\.org/", "", str(doi or "").strip().lower())
+
+
+def in_retracted(article: Dict[str, Any], retracted: Set[str]) -> bool:
+    """`retracted`: PMIDs e DOIs devolvidos por AcademicSearchService.find_retracted."""
+    return bool({str(article.get("pmid") or ""), normalize_doi(article.get("doi"))} & retracted)
 
 
 def classify(pubtypes: Iterable[str], journal: str = "", title: str = "") -> Tuple[int, str]:

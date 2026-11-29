@@ -35,3 +35,12 @@ Dê dois cliques no arquivo **`run.bat`** na pasta do projeto.
 ```powershell
 .venv\Scripts\streamlit.exe run app.py
 ```
+
+
+---
+
+## 🔒 Limites da chave padrão
+
+Quem não usa a própria chave do Gemini tem **20 usos por dia**, e o site inteiro tem **200**. O administrador conta no total, mas não é bloqueado. Para mudar, defina `LIMITE_DIARIO_USUARIO` e `LIMITE_DIARIO_GERAL` no `.env` ou nos Secrets do Streamlit (entre aspas) e compare com a [cota da sua conta](https://aistudio.google.com/rate-limit).
+
+Ao atualizar uma instalação com Supabase, rode `banco/schema.sql` **antes** de publicar o código. Sem a função `om_reserve_usage`, o site bloqueia a chave padrão por segurança.

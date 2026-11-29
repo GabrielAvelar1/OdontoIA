@@ -5,10 +5,11 @@ from dotenv import load_dotenv
 from rag_engine import OdontoRAG, DOCUMENTS_PATH
 from llm_service import stream_answer, resolve_api_key, PROVIDERS, DEFAULT_PROVIDER, DEFAULT_GEMINI_MODEL
 from academic_search_service import AcademicSearchService
-from usage_tracker import get_today_usage
+from usage_tracker import Quota, QuotaExceeded, get_today_usage
 import time
 import ui
 import pipeline
+from evidence import in_retracted
 from reference_library import ensure_reference_library
 import supabase_store
 import auth_ui
@@ -53,10 +54,13 @@ rag = get_rag_engine()
 academic = get_academic_service()
 
 
-@st.cache_resource(show_spinner="Preparando a Biblioteca de Referência (diretrizes e revisões Cochrane)...")
+@st.cache_resource(ttl=86400, show_spinner="Preparando a Biblioteca de Referência (diretrizes e revisões Cochrane)...")
 def load_reference_library():
-    # Roda uma vez por servidor: baixa do PubMed só o que ainda não está indexado
-    return ensure_reference_library(rag, academic)
+    # Roda ao iniciar o servidor e uma vez por dia: baixa do PubMed só o que ainda não está
+    # indexado e confere se algum artigo do acervo foi retratado
+    added = ensure_reference_library(rag, academic)
+    rag.refresh_retracted(academic)
+    return added
 
 
 load_reference_library()
@@ -109,18 +113,17 @@ with st.sidebar:
         st.divider()
 
     # Monitor de Consumo de Cota Diária
-    usage = get_today_usage()
-    used_today = usage.get("requests_today", 0)
-    daily_limit = usage.get("daily_limit", 1500)
-    rpm_limit = usage.get("rpm_limit", 15)
-    remaining = max(0, daily_limit - used_today)
-    progress_val = min(1.0, used_today / daily_limit)
+    usage = get_today_usage(current_user)
+    used, limit = usage["used"], usage["limit"]
 
-    st.subheader("📈 Uso da chave padrão hoje")
-    st.progress(progress_val)
-    st.caption(f"**Consultas realizadas hoje:** `{used_today}` / `{daily_limit}`")
-    st.caption(f"**Restantes hoje:** `{remaining}` consultas")
-    st.caption(f"⚡ **Capacidade:** até {rpm_limit} requisições/min")
+    st.subheader("📈 Seu uso gratuito hoje" if usage["scope"] == "usuario" else "📈 Uso da chave padrão hoje")
+    st.progress(min(1.0, used / limit) if limit else 1.0)
+    if usage["scope"] == "usuario":
+        st.caption(f"**{used}** de **{limit}** usos. Com a sua chave do Gemini, você não gasta esses usos.")
+    else:
+        st.caption(f"**{used}** de **{limit}** usos no total do site. Ao chegar no limite, só o administrador "
+                   "continua com a chave padrão.")
+    st.caption("O limite volta entre 4h e 5h da manhã (Brasília).")
 
     st.divider()
 
@@ -174,8 +177,7 @@ MODE_SHORT = {"live": "Ao vivo", "acervo": "Meu acervo"}
 REPO_SHORT = {**REPO_LABELS, "all": "3 bases", "scielo": "SciELO"}
 PROVIDER_LABELS = {
     "gemini": "Google Gemini — padrão (gratuito)",
-    "claude": "Anthropic Claude — sua chave",
-    "openai": "OpenAI — sua chave",
+    **{p: f"{info['label']} — sua chave" for p, info in PROVIDERS.items() if p != "gemini"},
 }
 
 st.session_state.setdefault("search_mode", "live")
@@ -221,28 +223,36 @@ with st.bottom:
         provider_info = PROVIDERS[provider]
         current_model = st.session_state.get(f"model_{provider}") or next(iter(provider_info["models"]), "")
         ai_label = provider_info["models"].get(current_model, current_model or provider_info["label"]).split(" (")[0]
+        if current_model not in provider_info["models"]:
+            # Nome digitado pode ser longo e espremer os outros botões no celular
+            ai_label = ai_label.split("/")[-1]
+            ai_label = ai_label if len(ai_label) <= 18 else ai_label[:17] + "…"
         needs_key = provider != "gemini" and not (st.session_state.get(f"user_key_{provider}") or "").strip()
         with st.popover(
             ai_label, icon=":material/key_off:" if needs_key else ":material/smart_toy:",
             key="pop_ai", disabled=busy,
         ):
-            st.radio("Inteligência artificial", options=list(PROVIDERS), format_func=PROVIDER_LABELS.get, key="ai_provider")
-            if provider == "openai":
-                model_choice = st.text_input("Modelo", placeholder="nome do modelo da sua conta OpenAI", key="model_openai")
-            else:
-                model_choice = st.selectbox(
-                    "Modelo",
-                    options=list(provider_info["models"]),
-                    format_func=lambda m: provider_info["models"][m],
-                    key=f"model_{provider}",
-                )
+            st.selectbox("Inteligência artificial", options=list(PROVIDERS), format_func=PROVIDER_LABELS.get, key="ai_provider")
+            model_choice = st.selectbox(
+                "Modelo",
+                options=list(provider_info["models"]),
+                format_func=lambda m: provider_info["models"].get(m, m),
+                key=f"model_{provider}",
+                # Nessas IAs, dá para digitar o código de outro modelo da conta
+                accept_new_options="base_url" in provider_info,
+                help="Você também pode digitar o código de outro modelo." if "base_url" in provider_info else None,
+            )
             user_key = st.text_input(
                 "Sua chave de API" + (" (opcional)" if provider == "gemini" else ""),
                 type="password",
                 placeholder="Cole sua chave aqui...",
                 key=f"user_key_{provider}",
-                help=f"A chave fica só nesta sessão e não é salva. Crie uma em {provider_info['key_url']}",
+                help="A chave fica só nesta sessão e não é salva.",
             ).strip() or None
+            st.link_button(
+                f"Pegar minha chave: {provider_info['label']}", provider_info["key_url"],
+                icon=":material/open_in_new:", use_container_width=True,
+            )
 
             if user_key:
                 st.caption(f"🔑 Usando a sua chave: {provider_info['label']}.")
@@ -325,13 +335,14 @@ with nav_chat:
         with st.chat_message("assistant", avatar="🦷"):
             history = history_for_llm()
             mode_label = MODE_LABELS[mode_option]
+            quota = Quota(current_user, required=provider == "gemini" and not user_key)
             status_label = "Pesquisando na literatura..." if mode_option == "live" else "Pesquisando no seu acervo..."
 
             try:
                 with st.status(status_label, expanded=False) as status:
                     if mode_option == "live":
                         status.write("Planejando os descritores e consultando PubMed, SciELO, Europe PMC e a Biblioteca de Referência...")
-                    search = pipeline.search(user_query, mode_option, repo_choice, history, active_key, rag, academic)
+                    search = pipeline.search(user_query, mode_option, repo_choice, history, active_key, rag, academic, quota)
                     sources_found = search["chunks"]
                     label = f"{len(sources_found)} trechos selecionados"
                     if search["articles_found"]:
@@ -354,9 +365,11 @@ with nav_chat:
                         model_name=model_choice,
                         meta=meta,
                         provider=provider,
+                        quota=quota,
                     ))
                     answer = answer if isinstance(answer, str) else "".join(map(str, answer))
-                    pipeline.store_answer(user_query, provider, model_choice, history, sources_found, answer, meta.get("model_used"))
+                    if not meta.get("error"):
+                        pipeline.store_answer(user_query, provider, model_choice, history, sources_found, answer, meta.get("model_used"))
 
                 new_msg = {
                     "role": "assistant",
@@ -370,6 +383,8 @@ with nav_chat:
                     "timing": "⚡ resposta em cache" if meta.get("cached") else
                               f"⏱ busca {search['seconds']:.0f} s · resposta {time.time() - t_answer:.0f} s",
                 }
+            except QuotaExceeded as e:
+                new_msg = {"role": "assistant", "content": f"⚠️ {e}"}
             except Exception:
                 logging.exception("Falha ao buscar ou responder")
                 new_msg = {
@@ -421,7 +436,8 @@ with nav_coletor:
                     source_filter=coletor_repo,
                     max_per_source=coletor_max,
                     study_type="all_evidence",
-                    api_key=active_key
+                    api_key=active_key,
+                    quota=Quota(current_user),
                 )
                 st.session_state.search_results = results
                 if not results:
@@ -471,7 +487,8 @@ with nav_coletor:
     else:
         st.caption(f"Total de artigos catalogados: **{len(saved_articles)}**")
         for art in saved_articles:
-            with st.expander(f"🔬 {art.get('repo_badge', '📄')} {art.get('title')} ({art.get('year')})"):
+            retracted = "⚠️ RETRATADO (fora das buscas) · " if in_retracted(art, rag.retracted) else ""
+            with st.expander(f"{retracted}🔬 {art.get('repo_badge', '📄')} {art.get('title')} ({art.get('year')})"):
                 st.markdown(f"**Autores:** {art.get('authors')}")
                 st.markdown(f"**Revista:** *{art.get('journal')}* | **Trechos Indexados:** `{art.get('chunks_count', '?')}`")
                 st.markdown(f"🔗 [Acessar Artigo Original]({art.get('url')})")

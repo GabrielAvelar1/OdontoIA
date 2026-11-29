@@ -34,10 +34,11 @@ os.chdir(ROOT)
 import pipeline  # noqa: E402
 from academic_search_service import AcademicSearchService  # noqa: E402
 from citation_check import check_quotes, summarize  # noqa: E402
-from llm_service import DEFAULT_GEMINI_MODEL, generate_answer  # noqa: E402
+from llm_service import DEFAULT_GEMINI_MODEL, PROVIDERS, generate_answer  # noqa: E402
 from rag_engine import OdontoRAG  # noqa: E402
 from reference_library import ensure_reference_library  # noqa: E402
-from ui import compute_basis, extract_confidence, split_answer  # noqa: E402
+from usage_tracker import Quota  # noqa: E402
+from ui import compute_basis, extract_confidence, limit_confidence, split_answer  # noqa: E402
 
 
 def norm(text: str) -> str:
@@ -52,9 +53,9 @@ def fact_hits(text: str, facts) -> int:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--provider", default="gemini", choices=["gemini", "claude", "openai"])
+    ap.add_argument("--provider", default="gemini", choices=list(PROVIDERS))
     ap.add_argument("--model", default=None)
-    ap.add_argument("--key", default=None, help="chave de API (obrigatória para claude/openai)")
+    ap.add_argument("--key", default=None, help="chave de API (obrigatória para todas, menos o Gemini)")
     ap.add_argument("--mode", default="live", choices=["live", "acervo"])
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--ids", default="", help="ex.: 1,5,9")
@@ -63,7 +64,7 @@ def main() -> None:
     if sys.stdout.encoding.lower() != "utf-8":
         sys.stdout.reconfigure(encoding="utf-8")
 
-    model = args.model or (DEFAULT_GEMINI_MODEL if args.provider == "gemini" else "claude-opus-5-5" if args.provider == "claude" else "")
+    model = args.model or (DEFAULT_GEMINI_MODEL if args.provider == "gemini" else next(iter(PROVIDERS[args.provider]["models"])))
     data = json.load(open(os.path.join(ROOT, "avaliacao", "perguntas.json"), encoding="utf-8"))
     questions = data["perguntas"]
     if args.ids:
@@ -74,13 +75,15 @@ def main() -> None:
 
     rag, academic = OdontoRAG(), AcademicSearchService()
     ensure_reference_library(rag, academic)
+    rag.refresh_retracted(academic)
 
     rows = []
     for n, q in enumerate(questions, 1):
         print(f"[{n}/{len(questions)}] {q['pergunta']}")
-        search = pipeline.search(q["pergunta"], args.mode, "all", None, args.key if args.provider == "gemini" else None, rag, academic)
+        quota = Quota()  # conta no total do site, sem bloquear a avaliação
+        search = pipeline.search(q["pergunta"], args.mode, "all", None, args.key if args.provider == "gemini" else None, rag, academic, quota)
         t0 = time.time()
-        result = generate_answer(q["pergunta"], search["chunks"], provider=args.provider, api_key=args.key, model_name=model)
+        result = generate_answer(q["pergunta"], search["chunks"], provider=args.provider, api_key=args.key, model_name=model, quota=quota)
         answer_s = round(time.time() - t0, 1)
 
         conf = extract_confidence(result["answer"])
@@ -88,6 +91,7 @@ def main() -> None:
         direct = split_answer(body)["direct"]
         basis = compute_basis(body, search["chunks"])
         checks = summarize(check_quotes(body, search["chunks"]))
+        limited = limit_confidence(conf["level"], conf["reason"], basis, checks)
         n_facts = len(q["fatos"])
         refs_used = sum(1 for c in search["chunks"] if c.get("collection") == "referencia")
         row = {
@@ -96,7 +100,8 @@ def main() -> None:
             "fatos_na_resposta_direta": fact_hits(direct, q["fatos"]),
             "fatos_na_resposta": fact_hits(body, q["fatos"]),
             "acerto_completo": int(fact_hits(body, q["fatos"]) == n_facts),
-            "certeza": conf["level"] or "não informada",
+            "certeza": limited["level"] or "não informada",
+            "certeza_declarada_pela_ia": conf["level"] or "não informada",
             "origem": basis["title"],
             "sem_fonte": int(basis["kind"] == "none"),
             "citacoes_total": checks["total"], "citacoes_conferidas": checks["ok"],

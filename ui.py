@@ -287,6 +287,7 @@ def compute_basis(answer: str, sources: List[Dict[str, Any]]) -> Dict[str, Any]:
     for group in _CITE_RE.findall(answer):
         for num in re.findall(r"\d+", group):
             cited.add(int(num))
+    invalid = sum(1 for n in cited if not 1 <= n <= len(sources))
     articles = books = compendio = 0
     for n in cited:
         if 1 <= n <= len(sources):
@@ -301,7 +302,8 @@ def compute_basis(answer: str, sources: List[Dict[str, Any]]) -> Dict[str, Any]:
     total = articles + books + compendio
 
     if total == 0:
-        return {"icon": "⚠️", "title": "Não baseada nas fontes", "detail": "Conhecimento geral da IA — nenhuma fonte foi citada", "kind": "none"}
+        return {"icon": "⚠️", "title": "Não baseada nas fontes", "detail": "Conhecimento geral da IA — nenhuma fonte válida foi citada",
+                "kind": "none", "invalid": invalid}
     parts = []
     if articles:
         parts.append(f"{articles} artigo{'s' if articles > 1 else ''} científico{'s' if articles > 1 else ''}")
@@ -319,7 +321,31 @@ def compute_basis(answer: str, sources: List[Dict[str, Any]]) -> Dict[str, Any]:
     if has_general:
         title += " · parte sem fonte"
         detail += " · algumas frases vêm de conhecimento geral"
-    return {"icon": icon, "title": title, "detail": detail, "kind": "partial" if has_general else "sourced"}
+    return {"icon": icon, "title": title, "detail": detail, "kind": "partial" if has_general else "sourced", "invalid": invalid}
+
+
+_LEVEL_ORDER = ("Baixa", "Moderada", "Alta")
+
+
+def limit_confidence(level: str, reason: str, basis: Dict[str, Any], checks: Dict[str, int]) -> Dict[str, str]:
+    """
+    A IA declara a certeza, mas o app impõe um teto com base no que dá para conferir:
+    nenhuma fonte citada → no máximo Baixa; parte sem fonte ou citação não encontrada → no máximo Moderada.
+    """
+    if basis["kind"] == "none":
+        cap, why = "Baixa", "nenhuma fonte válida foi citada"
+    elif basis["kind"] == "partial":
+        cap, why = "Moderada", "parte da resposta não tem fonte"
+    elif checks["missing"] or basis["invalid"]:
+        cap, why = "Moderada", "há citação não encontrada nas fontes"
+    else:
+        return {"level": level, "reason": reason}
+    if level and _LEVEL_ORDER.index(level) <= _LEVEL_ORDER.index(cap):
+        return {"level": level, "reason": reason}
+    if not level:
+        # Sem nível declarado, o app não inventa um: só garante o teto quando não há fonte
+        return {"level": "Baixa", "reason": f"Definida pelo app: {why}."} if cap == "Baixa" else {"level": "", "reason": reason}
+    return {"level": cap, "reason": f"Limitada pelo app: {why}. A IA havia indicado {level}."}
 
 
 _CHECK_BADGES = {
@@ -397,7 +423,9 @@ def render_answer(answer: str, key: str, sources: Optional[List[Dict[str, Any]]]
     if sources is not None and not answer.lstrip().startswith(("⚠️", "❌")):
         checks = check_quotes(answer, sources)
         summary = summarize_checks(checks)
-        render_verdict(conf["level"], conf["reason"], compute_basis(answer, sources), summary)
+        basis = compute_basis(answer, sources)
+        conf.update(limit_confidence(conf["level"], conf["reason"], basis, summary))
+        render_verdict(conf["level"], conf["reason"], basis, summary)
     parts = split_answer(answer)
     if parts["direct"]:
         with st.container(key=f"direct_{key}"):
