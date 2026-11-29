@@ -106,6 +106,9 @@ def main() -> None:
             "sem_fonte": int(basis["kind"] == "none"),
             "citacoes_total": checks["total"], "citacoes_conferidas": checks["ok"],
             "citacoes_fonte_trocada": checks["wrong_source"], "citacoes_nao_encontradas": checks["missing"],
+            "citacoes_alteradas": checks["altered"],
+            "trechos_sem_fonte_resposta_direta": basis["unsourced_direct"],
+            "trechos_sem_fonte_explicacao": basis["unsourced_rest"], "doses_sem_fonte": basis["unsourced_doses"],
             "trechos_biblioteca_referencia": refs_used, "trechos_total": len(search["chunks"]),
             "tempo_busca_s": search["seconds"], "tempo_resposta_s": answer_s,
             "modelo": result.get("model_used") or model,
@@ -146,8 +149,9 @@ def main() -> None:
 | Perguntas com todos os fatos | {pct(sum(r['acerto_completo'] for r in ok_rows), len(ok_rows))} |
 | Citações literais conferidas na fonte | {pct(sum(r['citacoes_conferidas'] for r in ok_rows), total_quotes)} |
 | Citações não encontradas (possível alucinação) | {pct(sum(r['citacoes_nao_encontradas'] for r in ok_rows), total_quotes)} |
+| Citações com diferenças que podem mudar o sentido | {pct(sum(r['citacoes_alteradas'] for r in ok_rows), total_quotes)} |
 | Respostas sem nenhuma fonte citada | {pct(sum(r['sem_fonte'] for r in ok_rows), len(ok_rows))} |
-| Certeza Alta / Moderada / Baixa | {levels['Alta']} / {levels['Moderada']} / {levels['Baixa']} |
+| Certeza da resposta direta: Alta / Moderada / Baixa | {levels['Alta']} / {levels['Moderada']} / {levels['Baixa']} |
 | Perguntas que usaram a Biblioteca de Referência | {pct(sum(1 for r in ok_rows if r['trechos_biblioteca_referencia']), len(ok_rows))} |
 | Tempo médio de busca / resposta | {mean('tempo_busca_s'):.1f} s / {mean('tempo_resposta_s'):.1f} s |
 

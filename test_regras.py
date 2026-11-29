@@ -11,32 +11,144 @@ import llm_service
 import pipeline
 import usage_tracker
 from academic_search_service import AcademicSearchService
+from citation_check import check_quotes
 from evidence import is_retracted
 from rag_engine import OdontoRAG
-from ui import compute_basis, limit_confidence
+from ui import compute_basis, limit_confidence, verdict_notes
 from usage_tracker import Quota, QuotaExceeded
 
 USER = {"id": "u1", "is_admin": False}
 ARTICLE = {"doc_type": "article", "text": "trecho"}
 
 
+GENERAL = "*(conhecimento consolidado — não localizado nas fontes recuperadas)*"
+
+
 class CertezaTests(unittest.TestCase):
-    def level(self, declared, answer, missing=0):
-        return limit_confidence(declared, "motivo", compute_basis(answer, [ARTICLE]), {"missing": missing})["level"]
+    def level(self, declared, direct, rest="", **checks):
+        answer = f"### ✅ Resposta direta\n{direct}\n\n### 📖 Explicação completa\n{rest}\n"
+        basis = compute_basis(answer, [ARTICLE])
+        return limit_confidence(declared, "motivo", basis, {"missing": 0, "altered": 0, **checks})["level"]
 
     def test_teto_da_certeza(self):
-        general = "Frase (conhecimento consolidado — não localizado nas fontes recuperadas)."
         self.assertEqual(self.level("Alta", "Sem citação."), "Baixa")
         self.assertEqual(self.level("Alta", "Fonte que não existe [F9]."), "Baixa")
         self.assertEqual(self.level("", "Sem citação."), "Baixa")
-        self.assertEqual(self.level("Alta", f"Dado [F1]. {general}"), "Moderada")
+        self.assertEqual(self.level("Alta", f"Definição {GENERAL}.", "Detalhe [F1]."), "Baixa")
+        self.assertEqual(self.level("Alta", f"Dado [F1]. Outro dado {GENERAL}."), "Moderada")
+        self.assertEqual(self.level("Alta", "Sem citação aqui.", "Só aqui [F1]."), "Moderada")
         self.assertEqual(self.level("Alta", "Dado [F1].", missing=1), "Moderada")
+        self.assertEqual(self.level("Alta", "Dado [F1].", altered=1), "Moderada")
         self.assertEqual(self.level("Alta", "Dado [F1] e [F9]."), "Moderada")
         self.assertEqual(self.level("Alta", "Dado [F1]."), "Alta")
+
+    def test_detalhe_sem_fonte_na_explicacao_nao_baixa_a_certeza(self):
+        self.assertEqual(self.level("Alta", "Sim [F1].", f"Isolar o campo por 30 segundos {GENERAL}."), "Alta")
 
     def test_o_app_nunca_aumenta_a_certeza(self):
         self.assertEqual(self.level("Baixa", "Dado [F1].", missing=1), "Baixa")
         self.assertEqual(self.level("", "Dado [F1].", missing=1), "")
+
+    def test_resposta_sem_secoes_e_avaliada_inteira(self):
+        basis = compute_basis(f"Dado [F1]. Outro {GENERAL}.", [ARTICLE])
+        self.assertEqual((basis["unsourced_direct"], basis["unsourced_rest"]), (1, 0))
+
+    def test_dose_sem_fonte_limita_a_certeza_em_qualquer_lugar(self):
+        for text in (
+            f"Usar **4 mg** via oral {GENERAL}.",
+            f"Usar **4** mg via oral {GENERAL}.",
+            f"Usar 4 mg via oral. {GENERAL}",
+            f"Usar 4 mg via oral [F1] {GENERAL}.",        # com fonte e sem fonte ao mesmo tempo
+            f"Usar 4 mg via oral {GENERAL} [F1].",
+            f"{GENERAL} Usar 4 mg via oral.",
+            f"**Dose:** {GENERAL} 4 mg via oral.",
+            f"**Esquema {GENERAL}:**\n- Amoxicilina 500 mg\n- Repouso",
+            f"**Esquema:** {GENERAL}\n- Amoxicilina 500 mg",
+            "Pelo conhecimento consolidado, usar 4 mg.",
+            f"Com força leve na sondagem, usar 2 g de amoxicilina {GENERAL}.",
+            f"Se a pressão estiver controlada, usar 4 mg {GENERAL}.",
+            f"Sondar com força de 25 g. Usar 2 g por via oral {GENERAL}.",
+            f"Tomar 2 gramas de amoxicilina {GENERAL}.",
+            f"Tomar dois comprimidos {GENERAL}.",
+            f"Tomar de 8/8h {GENERAL}.",
+            f"Manter a cada 12 horas {GENERAL}.",
+            f"Manter por 7 dias {GENERAL}.",
+        ):
+            self.assertEqual(self.level("Alta", "Sim [F1].", text), "Moderada", text)
+
+    def test_dose_com_fonte_nao_e_confundida_com_detalhe_sem_fonte(self):
+        for text in (f"Usar 4 mg [F1]. Cuidado com alergia {GENERAL}.",
+                     f"Cuidado com alergia {GENERAL}. Usar 4 mg [F1].",
+                     f"Força clínica de 0,2 N (20 a 25 gramas) {GENERAL}.",
+                     f"Sondar com pressão de 20 a 25 g {GENERAL}.",
+                     f"Sondar com 0,25 N (cerca de 25 g) {GENERAL}.",
+                     f"Sondar com força de 0.25 N ou 25 gramas {GENERAL}.",
+                     f"Bolsa de 4 mm {GENERAL}.", f"Ácido a 37% por 15 a 30 segundos {GENERAL}."):
+            self.assertEqual(self.level("Alta", "Sim [F1].", text), "Alta", text)
+
+    def test_avisos_separados(self):
+        answer = f"### ✅ Resposta direta\nSim [F1].\n\n### 📖 Explicação\nUsar 4 mg {GENERAL}.\nIsolar {GENERAL}."
+        notes = verdict_notes("Baixa", compute_basis(answer, [ARTICLE]))
+        self.assertIn("dose", notes[0])
+        self.assertIn("2 trechos", notes[1])
+        self.assertIn("não significa que a resposta esteja errada", notes[2])
+        self.assertEqual(verdict_notes("Alta", compute_basis("### ✅ Resposta direta\nSim [F1].", [ARTICLE])), [])
+
+
+class CitacoesTests(unittest.TestCase):
+    SOURCE = ("Regarding clinical outcomes, although the BD group exhibited a trend toward enhanced dentin bridge "
+              "formation, both capping agents yielded an excellent 100% clinical success rate. Throughout the "
+              "observation period all teeth were vital.")
+
+    def status(self, quote, source=None, fn=1, extra=()):
+        answer = f'### 📝 Comprovação textual\n- *"{quote}"* — **[F{fn}] Autor**\n'
+        return check_quotes(answer, [{"text": source or self.SOURCE}, *({"text": t} for t in extra)])[0]["status"]
+
+    def test_diferenca_que_nao_muda_o_sentido_e_parecida(self):
+        base = "the BD group exhibits a trend toward enhanced dentin bridge formation"
+        self.assertEqual(self.status(base + ", both capping agents yielded an excellent 100% clinical success rate."), "parecido")
+        self.assertEqual(self.status(base), "parecido")  # o tamanho da citação não pode mudar o resultado
+        self.assertEqual(self.status("exhibits a trend toward enhanced dentin bridge formation"), "parecido")
+        self.assertEqual(self.status("the treatment of deep caries in adults", "the treat- ment of deep caries in adults"), "parecido")
+
+    def test_copia_exata_ignora_so_pontuacao(self):
+        self.assertEqual(self.status("Both capping agents yielded an excellent 100% clinical success rate"), "exato")
+        self.assertEqual(self.status("A dose máxima é de 4.4 mg/kg em adultos", "a dose maxima é de 4,4 mg/kg em adultos"), "exato")
+        self.assertEqual(self.status("risk was lower in the group (p < 0.05)", "Risk was lower in the group (p &lt; 0.05)"), "exato")
+
+    def test_titulo_grudado_na_frase_da_fonte_nao_atrapalha(self):
+        self.assertEqual(self.status("A periodontitis case is defined by the loss of support",
+                                     "more than 30% bleeding sitesA periodontitis case is defined by the loss of support."), "exato")
+
+    def test_mudanca_de_sentido_e_recusada(self):
+        for source, quote in (
+            ("patients should receive 500 mg of amoxicillin before the surgery", "patients should receive 50 mg of amoxicillin before the surgery"),
+            ("patients should receive 500 mg of amoxicillin before the surgery", "patients should receive 500 g of amoxicillin before the surgery"),
+            ("adults received exactly 10 µg of the drug before the surgery", "adults received exactly 10 g of the drug before the surgery"),
+            ("the maximum dose of lidocaine is 4.4 mg/kg in healthy adults", "the maximum dose of lidocaine is 44 mg/kg in healthy adults"),
+            ("the maximum dose is 4.4 mg/kg of lidocaine in healthy adults", "4 mg/kg of lidocaine in healthy adults"),
+            ("antibiotics are not recommended before the extraction of teeth", "antibiotics are recommended before the extraction of teeth"),
+            ("antibiotics are recommended before the extraction of teeth", "antibiotics are not recommended before the extraction of teeth"),
+            ("o antibiótico não é recomendado antes da exodontia simples", "o antibiótico é recomendado antes da exodontia simples"),
+            ("the treatment increased the risk of bleeding after the surgery", "the treatment decreased the risk of bleeding after the surgery"),
+            ("the drug is contraindicated in patients with severe liver disease", "the drug is indicated in patients with severe liver disease"),
+            ("patients received prednisone every day before the oral surgery", "patients received prednisolone every day before the oral surgery"),
+            ("the difference between both groups was significant (p > 0.05)", "the difference between both groups was significant (p < 0.05)"),
+            ("the mean difference between both groups was -1.2 mm in adults", "the mean difference between both groups was 1.2 mm in adults"),
+        ):
+            self.assertIn(self.status(quote, source), ("alterado", "ausente"), quote)
+
+    def test_status_alterado_ausente_e_outra_fonte(self):
+        changed = "both capping agents yielded an excellent 10% clinical success rate"
+        self.assertEqual(self.status(changed), "alterado")
+        self.assertEqual(self.status("uma frase inventada que não aparece em nenhuma fonte"), "ausente")
+        right = "both capping agents yielded an excellent 10% clinical success rate in this other study"
+        self.assertEqual(self.status(changed, extra=[right]), "outra")
+
+    def test_pedaco_curto_com_numero_tambem_e_conferido(self):
+        source = "amoxicillin was given to adult patients before surgery at 500 mg daily"
+        self.assertEqual(self.status("amoxicillin was given to adult patients ... 500 mg", source), "exato")
+        self.assertNotIn(self.status("amoxicillin was given to adult patients ... 900 mg", source), ("exato", "parecido"))
 
 
 class RetratadosTests(unittest.TestCase):
