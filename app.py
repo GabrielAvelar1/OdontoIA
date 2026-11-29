@@ -75,7 +75,7 @@ if "search_results" not in st.session_state:
 # Vem antes da barra lateral para `busy` travar também os botões dela; st.bottom mantém a caixa no rodapé
 with st.bottom:
     chat_query = st.chat_input(
-        "Pergunte sobre condutas, técnicas, fármacos, doses ou evidências...",
+        "Faça uma pergunta ou cole uma questão de prova...",
         submit_mode="disable",
     )
     # Qualquer clique no meio da resposta recarregaria a página e interromperia a IA
@@ -308,6 +308,9 @@ with nav_chat:
                 with st.container(key=f"umsg_{i}"):
                     st.markdown(msg["content"])
             else:
+                if msg.get("weaker_model"):
+                    st.warning("O modelo escolhido não respondeu. Esta resposta é do **Gemini Flash-Lite**, um modelo "
+                               "reserva que pode errar mais. Confira com atenção, tente mais tarde ou use a sua chave.")
                 ui.render_answer(msg["content"], key=f"h{i}", sources=msg.get("sources", []))
                 ui.render_meta(meta_items(msg))
                 ui.render_sources(msg.get("sources", []))
@@ -368,7 +371,8 @@ with nav_chat:
                         quota=quota,
                     ))
                     answer = answer if isinstance(answer, str) else "".join(map(str, answer))
-                    if not meta.get("error"):
+                    # A resposta do modelo reserva não vai para o cache: o modelo escolhido pode voltar logo
+                    if not meta.get("error") and not meta.get("weaker_model"):
                         pipeline.store_answer(user_query, provider, model_choice, history, sources_found, answer, meta.get("model_used"))
 
                 new_msg = {
@@ -380,6 +384,7 @@ with nav_chat:
                     "mode": mode_label,
                     "articles_found": search.get("articles_found"),
                     "model_used": meta.get("model_used"),
+                    "weaker_model": meta.get("weaker_model", False),
                     "timing": "⚡ resposta em cache" if meta.get("cached") else
                               f"⏱ busca {search['seconds']:.0f} s · resposta {time.time() - t_answer:.0f} s",
                 }

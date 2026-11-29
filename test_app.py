@@ -22,6 +22,7 @@ class AppTests(unittest.TestCase):
         })
         self.stream = MagicMock(side_effect=lambda **kw: iter(["resposta"]))
         self.reserve = MagicMock(return_value="ok")
+        self.store = MagicMock()
         self.popover = MagicMock(wraps=st.popover)
         rag = MagicMock()
         rag.get_stats.return_value = {"total_chunks": 0, "total_files": 0, "total_articles": 0, "files": []}
@@ -42,7 +43,7 @@ class AppTests(unittest.TestCase):
             "reference_library.ensure_reference_library": lambda *args: 0,
             "pipeline.search": self.search,
             "pipeline.get_cached_answer": lambda *args: None,
-            "pipeline.store_answer": lambda *args: None,
+            "pipeline.store_answer": self.store,
             "llm_service.stream_answer": self.stream,
             "streamlit.popover": self.popover,
         }
@@ -92,6 +93,26 @@ class AppTests(unittest.TestCase):
         self.reserve.return_value = "geral"
         self.app.chat_input[0].set_value("pergunta").run()
         self.assertTrue(self.saved[1]["content"].startswith("⚠️ A chave gratuita do site"))
+
+    def test_resposta_do_modelo_reserva_tem_aviso_e_nao_vai_para_o_cache(self):
+        def stream(weaker):
+            def run(**kw):
+                kw["meta"].update(model_used="modelo", weaker_model=weaker)
+                yield "resposta"
+            return run
+
+        self.stream.side_effect = stream(False)
+        self.app.chat_input[0].set_value("pergunta").run()
+        self.assertFalse(self.app.warning)
+        self.store.assert_called_once()
+
+        self.store.reset_mock()
+        self.stream.side_effect = stream(True)
+        self.app.chat_input[0].set_value("outra").run()
+        self.assertFalse(self.app.exception)
+        self.assertIn("Flash-Lite", self.app.warning[0].value)
+        self.assertTrue(self.saved[-1]["weaker_model"])
+        self.store.assert_not_called()
 
     def test_sair_apaga_as_chaves(self):
         self.type_key("gemini")

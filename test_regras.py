@@ -18,7 +18,7 @@ from ui import compute_basis, limit_confidence, verdict_notes
 from usage_tracker import Quota, QuotaExceeded
 
 USER = {"id": "u1", "is_admin": False}
-ARTICLE = {"doc_type": "article", "text": "trecho"}
+ARTICLE = {"doc_type": "article", "text": "trecho", "evidence_rank": 1}  # revisão sistemática: não limita a certeza
 
 
 GENERAL = "*(conhecimento consolidado — não localizado nas fontes recuperadas)*"

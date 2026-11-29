@@ -1,6 +1,8 @@
 import os
+import time
 from typing import List, Dict, Any, Optional, Iterator
 from dotenv import load_dotenv
+from exam import EXAM_FORMAT, is_exam_question
 
 load_dotenv()
 
@@ -15,15 +17,13 @@ from create_sample_library import PDF_FILENAME as COMPENDIO_FILENAME
 DEFAULT_PROVIDER = "gemini"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
 
-# Ordem de tentativa quando um modelo está sobrecarregado (503) ou sem cota (429)
-GEMINI_FALLBACK_MODELS = [
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",   # rápido e estável: primeira reserva para não travar a resposta
-    "gemini-3.8-flash",
-    "gemini-flash-latest",
-    "gemini-2.5-flash",
-    "gemini-3.7-flash",        # funciona, mas levou ~50 s nos testes
-]
+# Ordem de tentativa quando um modelo está sobrecarregado (503) ou sem cota (429). O Lite fica por último:
+# no teste com o ENADE 2023, acertou 8 de 12 questões, e o 3.5 Flash acertou 8 de 8 (questões diferentes).
+# No plano gratuito, o Google informou em 29/11/2026 um limite de 20 pedidos por dia no 3.5 Flash, para o projeto todo.
+LITE_MODEL = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.7-flash", LITE_MODEL]
+GEMINI_TIMEOUT_SECONDS = 120  # uma resposta já levou 325 s; as normais ficaram abaixo de 60 s no mesmo teste
+SLOW_FAILURE_SECONDS = 60     # depois de uma falha demorada, vai direto para o Lite
 
 PROVIDERS: Dict[str, Dict[str, Any]] = {
     "gemini": {
@@ -109,7 +109,7 @@ Toda a resposta gira em torno desse núcleo. Se a pergunta tiver várias partes,
 A PRIMEIRA linha da resposta é exatamente:
 CONFIANÇA: <Alta|Moderada|Baixa> — <motivo em até 12 palavras>
 A confiança vale só para a Resposta direta: indica o quanto os fragmentos comprovam o núcleo, não se a resposta parece certa. Detalhes sem fonte na Explicação não mudam o nível, exceto doses.
-  • Alta: as fontes respondem diretamente ao núcleo e concordam, e incluem diretriz, revisão sistemática ou ensaio clínico randomizado (veja o "Nível de evidência" de cada fragmento).
+  • Alta: as fontes CITADAS na resposta direta respondem diretamente ao núcleo e concordam, e incluem diretriz, revisão sistemática ou ensaio clínico randomizado (veja o "Nível de evidência" de cada fragmento).
   • Moderada: as fontes respondem só em parte, são estudos menores ou há divergência entre elas.
   • Baixa: as fontes quase não tratam do núcleo e a resposta depende de conhecimento geral.
 
@@ -117,7 +117,7 @@ A confiança vale só para a Resposta direta: indica o quanto os fragmentos comp
 1 a 4 frases que respondem ao núcleo com o dado concreto (o número, o nome, o sim/não, a escolha), já na primeira frase.
 Proibido: introduções, repetir a pergunta, "De acordo com a literatura...", "É importante destacar...".
 Se a pergunta tem várias partes, use um item curto por parte.
-Cite [Fn] em cada frase que tenha fonte. Frase sem fonte segue a regra 3. Não cite um fragmento que só trata do mesmo tema: ele precisa comprovar o que a frase diz.
+Cite [Fn] em cada frase que tenha fonte. Frase sem fonte segue a regra 3. Não cite um fragmento que só trata do mesmo tema: ele precisa comprovar o que a frase diz. Antes de citar, encontre no fragmento o trecho que comprova a frase; se não encontrar, use a marca.
 
 ### 📖 Explicação completa
 Desenvolva a resposta como um professor de clínica:
@@ -211,7 +211,10 @@ def build_context_text(context_chunks: List[Dict[str, Any]]) -> str:
                 f"Citação: {format_source_label(chunk)}\n"
                 f"Conteúdo:\n{chunk['text']}"
             )
-    return "\n\n".join(blocks)
+    return "\n\n".join(blocks) or (
+        "Nenhum fragmento relacionado à pergunta foi encontrado. Siga a regra 3: marque cada frase como "
+        "conhecimento consolidado, não cite [Fn] e use CONFIANÇA: Baixa."
+    )
 
 
 def format_history(history: Optional[List[Dict[str, Any]]], max_turns: int = 4) -> str:
@@ -222,29 +225,29 @@ def format_history(history: Optional[List[Dict[str, Any]]], max_turns: int = 4) 
     for msg in history[-max_turns * 2:]:
         role = "Usuário" if msg.get("role") == "user" else "OdontoMind"
         content = (msg.get("content") or "").strip()
+        limit = 3000 if msg.get("role") == "user" else 700  # uma questão de prova precisa caber inteira
         if msg.get("role") != "user":
             # Guarda só a resposta direta para não estourar o contexto
             content = content.split("### 📖")[0].strip()
-        lines.append(f"{role}: {content[:700]}")
+        lines.append(f"{role}: {content[:limit]}")
     return "\n".join(lines)
 
 
 def build_user_prompt(query: str, context_chunks: List[Dict[str, Any]], history: Optional[List[Dict[str, Any]]] = None) -> str:
     history_text = format_history(history)
     history_block = f"HISTÓRICO RECENTE DA CONVERSA:\n{history_text}\n\n" if history_text else ""
+    if is_exam_question(query):
+        reminder = f"{EXAM_FORMAT}\n\nLembrete: a primeira linha é \"CONFIANÇA: ...\" e depois vem o Gabarito da PERGUNTA ATUAL."
+    else:
+        reminder = ('Lembrete: a primeira linha é "CONFIANÇA: ...", em seguida "### ✅ Resposta direta" respondendo '
+                    "exatamente ao núcleo da PERGUNTA ATUAL, depois o restante do formato obrigatório.")
     return f"""{history_block}PERGUNTA ATUAL:
 {query}
 
 FRAGMENTOS DA LITERATURA:
 {build_context_text(context_chunks)}
 
-Lembrete: a primeira linha é "CONFIANÇA: ...", em seguida "### ✅ Resposta direta" respondendo exatamente ao núcleo da PERGUNTA ATUAL, depois o restante do formato obrigatório."""
-
-
-NO_CONTEXT_ANSWER = (
-    "⚠️ **Nenhum documento relevante encontrado.**\n\n"
-    "Tente termos clínicos mais diretos ou use o modo *Pesquisa ao vivo*."
-)
+{reminder}"""
 
 
 def _missing_key_answer(provider: str) -> str:
@@ -259,7 +262,8 @@ def _stream_gemini(user_prompt: str, key: str, model_name: Optional[str], meta: 
     try:
         from google import genai
         from google.genai import types
-        client = genai.Client(api_key=key)
+        client = genai.Client(
+            api_key=key, http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_SECONDS * 1000))
     except Exception as err:
         yield f"❌ Erro ao iniciar o cliente do Gemini: `{err}`"
         return
@@ -268,8 +272,11 @@ def _stream_gemini(user_prompt: str, key: str, model_name: Optional[str], meta: 
     models_to_try = list(dict.fromkeys(([model_name] if model_name else []) + GEMINI_FALLBACK_MODELS))
     last_error: Optional[Exception] = None
 
+    slow_failure = False
     for m in models_to_try:
-        started = False
+        if slow_failure and m != LITE_MODEL:
+            continue
+        started, start_time = False, time.monotonic()
         try:
             for part in client.models.generate_content_stream(model=m, contents=user_prompt, config=config):
                 text = getattr(part, "text", None)
@@ -277,11 +284,14 @@ def _stream_gemini(user_prompt: str, key: str, model_name: Optional[str], meta: 
                     if not started:
                         started = True
                         meta["model_used"] = m
+                        meta["weaker_model"] = m == LITE_MODEL and models_to_try[0] != LITE_MODEL
                     yield text
             if started:
                 return
+            slow_failure |= time.monotonic() - start_time > SLOW_FAILURE_SECONDS
         except Exception as err:
             last_error = err
+            slow_failure |= time.monotonic() - start_time > SLOW_FAILURE_SECONDS
             if started:
                 # A resposta já começou a aparecer: não reinicia com outro modelo
                 yield f"\n\n⚠️ A resposta foi interrompida: `{err}`"
@@ -381,10 +391,6 @@ def stream_answer(
     meta = meta if meta is not None else {}
     provider = (provider or DEFAULT_PROVIDER).lower()
     meta["provider"] = provider
-
-    if not context_chunks:
-        yield NO_CONTEXT_ANSWER
-        return
 
     if provider == "gemini":
         key = resolve_api_key("gemini", api_key)

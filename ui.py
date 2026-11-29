@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 import streamlit as st
 
+from exam import has_conflict
 from citation_check import check_quotes, summarize as summarize_checks
 
 # Paleta "porcelana clínica": marfim de esmalte, verde-petróleo e um acento âmbar para alertas.
@@ -118,6 +119,7 @@ CSS = """
 .om-verdict-help summary { cursor: pointer; }
 .om-verdict-help p, .om-verdict-help li { font-size: 0.82rem; }
 @media (max-width: 820px) { .om-verdict { grid-template-columns: 1fr; } }
+.om-nosource { font-size: 0.72rem; font-weight: 600; border-radius: 4px; padding: 0 0.35rem; color: var(--om-amber); background: var(--om-amber-soft); font-style: normal; white-space: nowrap; }
 .om-check { display: inline-block; font-size: 0.72rem; font-weight: 600; border-radius: 4px; padding: 0 0.35rem; margin-left: 0.3rem; font-style: normal; }
 .om-check-ok { color: var(--om-teal); background: var(--om-teal-soft); }
 .om-check-warn { color: var(--om-amber); background: var(--om-amber-soft); }
@@ -248,10 +250,22 @@ def render_hero() -> None:
 _CITE_RE = re.compile(r"\[(F\d+(?:\s*[,;]\s*F?\d+)*)\]")
 
 
+# Marca longa repetida em cada frase cansa a leitura: na tela, vira uma etiqueta curta.
+# Só tira os asteriscos quando abrem e fecham a própria marca, para não quebrar um negrito vizinho.
+_NO_SOURCE_RE = re.compile(
+    r"(?<!\*)\*\([^()\n]{0,40}conhecimento consolidado[^()\n]*\)\*(?!\*)|\([^()\n]{0,40}conhecimento consolidado[^()\n]*\)",
+    re.IGNORECASE,
+)
+
+
 def _style_citations(markdown_text: str) -> str:
     """Transforma [F1, F3] em pequenas etiquetas visuais (o texto continua legível sem CSS).
     Neutraliza qualquer HTML vindo do modelo antes de renderizar com unsafe_allow_html."""
     markdown_text = markdown_text.replace("<", "&lt;")
+    markdown_text = _NO_SOURCE_RE.sub(
+        '<span class="om-nosource" title="Conhecimento consolidado: não localizado nas fontes encontradas">sem fonte</span>',
+        markdown_text,
+    )
     return _CITE_RE.sub(lambda m: f'<span class="om-cite">{html.escape(m.group(1))}</span>', markdown_text)
 
 
@@ -276,9 +290,17 @@ def extract_confidence(answer: str) -> Dict[str, str]:
     """Lê a linha 'CONFIANÇA: Alta — motivo' que o modelo escreve no topo e a remove do texto."""
     match = _CONF_RE.search(answer[:400])
     if not match:
-        return {"level": "", "reason": "", "body": answer}
+        return {"level": "", "reason": "", "body": _drop_conflicting_citations(answer)}
     body = (answer[: match.start()] + answer[match.end():]).lstrip()
-    return {"level": match.group(1).capitalize(), "reason": match.group(2).strip(" *_"), "body": body}
+    return {"level": match.group(1).capitalize(), "reason": match.group(2).strip(" *_"), "body": _drop_conflicting_citations(body)}
+
+
+def _drop_conflicting_citations(answer: str) -> str:
+    """Se a IA põe [Fn] e "sem fonte" na mesma frase, vale o mais cauteloso: fica só "sem fonte"."""
+    mark = r"\*?\([^()\n]{0,40}conhecimento consolidado[^()\n]*\)\*?"
+    cites = r"(?:[^\S\n]*\[F\d[^\]\n]*\](?:[^\S\n]*[,;])?)+"
+    answer = re.sub(rf"{cites}([^\S\n]*[.,;]?[^\S\n]*)({mark})", r"\1\2", answer, flags=re.IGNORECASE)
+    return re.sub(rf"({mark}){cites}", r"\1", answer, flags=re.IGNORECASE)
 
 
 _GENERAL_RE = re.compile(r"\([^()\n]{0,40}conhecimento consolidado[^)\n]*\)|conhecimento consolidado", re.IGNORECASE)
@@ -336,6 +358,14 @@ def _has_dose(passage: str) -> bool:
     return bool(_DOSE_RE.search(_FORCE_RE.sub("", passage)))
 
 
+_EXAM_SECTION_RE = re.compile(r"^#{2,4}[^\n]*Corre[çc][ãa]o item por item.*?(?=^#{2,4}\s|\Z)", re.IGNORECASE | re.MULTILINE | re.DOTALL)
+
+
+def _is_strong(src: Dict[str, Any]) -> bool:
+    """Diretriz, revisão sistemática ou ensaio clínico randomizado (inclui os manuais do Ministério da Saúde)."""
+    return int(src.get("evidence_rank") or 0) in (1, 2) or str(src.get("source", "")).startswith("MS_")
+
+
 def compute_basis(answer: str, sources: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
     Descobre de onde a resposta veio olhando as citações [Fn] que o modelo realmente usou.
@@ -360,11 +390,21 @@ def compute_basis(answer: str, sources: List[Dict[str, Any]]) -> Dict[str, Any]:
     parts_text = split_answer(answer)
     direct = parts_text["direct"] or answer
     rest = parts_text["rest"] if parts_text["direct"] else ""
+    # Em questão de prova, o gabarito depende de cada item: a correção conta como resposta direta
+    exam = _EXAM_SECTION_RE.search(rest)
+    conflict = bool(exam) and has_conflict(direct, exam.group())
+    if exam:
+        direct += "\n" + exam.group()
+        rest = rest[: exam.start()] + rest[exam.end():]
     direct_cited = {int(n) for group in _CITE_RE.findall(direct) for n in re.findall(r"\d+", group)}
     unsourced_direct, unsourced_rest = unsourced_passages(direct), unsourced_passages(rest)
     info = {
         "invalid": invalid,
+        "exam": bool(exam),
+        "conflict": conflict,
         "direct_cited": any(1 <= n <= len(sources) for n in direct_cited),
+        "direct_sources": sorted(n for n in direct_cited if 1 <= n <= len(sources)),
+        "direct_strong": any(_is_strong(sources[n - 1]) for n in direct_cited if 1 <= n <= len(sources)),
         "unsourced_direct": len(unsourced_direct),
         "unsourced_rest": len(unsourced_rest),
         "unsourced_doses": sum(1 for p in unsourced_direct + unsourced_rest if _has_dose(p)),
@@ -403,20 +443,27 @@ def limit_confidence(level: str, reason: str, basis: Dict[str, Any], checks: Dic
     Certeza da RESPOSTA DIRETA: a IA declara um nível e o app só pode baixá-lo. Detalhes sem fonte na
     explicação geram um aviso separado, mas uma dose sem fonte limita o nível onde quer que apareça.
     """
-    if basis["kind"] == "none":
+    part = "correção" if basis["exam"] else "resposta direta"
+    if basis["conflict"]:
+        cap, why = "Baixa", "o gabarito não combina com a correção dos itens"
+    elif basis["kind"] == "none":
         cap, why = "Baixa", "nenhuma fonte válida foi citada"
     elif basis["unsourced_direct"] and not basis["direct_cited"]:
-        cap, why = "Baixa", "a resposta direta não tem fonte"
+        cap, why = "Baixa", f"a {part} não tem fonte"
     elif basis["unsourced_direct"]:
-        cap, why = "Moderada", "parte da resposta direta não tem fonte"
+        cap, why = "Moderada", f"parte da {part} não tem fonte"
     elif not basis["direct_cited"]:
-        cap, why = "Moderada", "a resposta direta não cita uma fonte"
+        cap, why = "Moderada", f"a {part} não cita uma fonte"
     elif basis["unsourced_doses"]:
         cap, why = "Moderada", "há dose ou posologia sem fonte"
     elif checks["altered"]:
         cap, why = "Moderada", "há citação com diferenças que podem mudar o sentido"
     elif checks["missing"] or basis["invalid"]:
         cap, why = "Moderada", "há citação não encontrada nas fontes"
+    elif basis["exam"] and set(basis["direct_sources"]) - set(checks["quoted"]):
+        cap, why = "Moderada", "há fonte citada sem um trecho conferido"
+    elif not basis["direct_strong"]:
+        cap, why = "Moderada", f"a {part} não cita diretriz, revisão sistemática ou ensaio clínico randomizado"
     else:
         return {"level": level, "reason": reason}
     if level and _LEVEL_ORDER.index(level) <= _LEVEL_ORDER.index(cap):
@@ -430,12 +477,19 @@ def limit_confidence(level: str, reason: str, basis: Dict[str, Any], checks: Dic
 def verdict_notes(level: str, basis: Dict[str, Any]) -> List[str]:
     """Avisos mostrados abaixo dos quadros de origem, certeza e citações."""
     notes = []
+    if basis["conflict"]:
+        notes.append("⚠️ O gabarito não combina com a correção dos itens. Não use esta resposta sem conferir.")
+    if basis["exam"]:
+        notes.append("📝 Questão de prova: a IA pode errar. Confira o gabarito oficial ou pergunte ao professor.")
+        n = basis["unsourced_direct"]
+        if n:
+            notes.append(f"ℹ️ A correção tem {n} trecho{'s' if n > 1 else ''} sem fonte confirmada.")
     if basis["unsourced_doses"]:
         notes.append("⚠️ Há dose ou posologia sem fonte. Confira na bula ou em uma fonte confiável antes de usar.")
     n = basis["unsourced_rest"]
     if n:
         notes.append(f"ℹ️ A explicação tem {n} trecho{'s' if n > 1 else ''} sem fonte confirmada, "
-                     f"marcado{'s' if n > 1 else ''} como “conhecimento consolidado”.")
+                     f"marcado{'s' if n > 1 else ''} como “sem fonte”.")
     if level == "Baixa":
         notes.append("ℹ️ Certeza baixa não significa que a resposta esteja errada. As fontes podem tratar do tema "
                      "sem comprovar o ponto principal. Confira em um livro ou em outra fonte confiável.")
@@ -445,11 +499,11 @@ def verdict_notes(level: str, basis: Dict[str, Any]) -> List[str]:
 _CERTAINTY_HELP = (
     "<details class='om-verdict-help'><summary>O que esse nível significa?</summary>"
     "<p>Ele mostra o quanto as fontes encontradas comprovam a <b>resposta direta</b>. "
-    "Não mede se a resposta está certa e não equivale ao GRADE.</p><ul>"
-    "<li><b>Alta:</b> as fontes respondem direto à pergunta, concordam entre si e incluem diretriz, "
+    "Em questões de prova, avalia a correção de todos os itens. Não mede se a resposta está certa e não equivale ao GRADE.</p><ul>"
+    "<li><b>Alta:</b> as fontes citadas respondem direto à pergunta, concordam entre si e incluem diretriz, "
     "revisão sistemática ou ensaio clínico randomizado.</li>"
     "<li><b>Moderada:</b> as fontes respondem só em parte, são estudos menores ou discordam. "
-    "Também é o máximo quando há problema em uma citação, dose sem fonte ou resposta direta sem citação.</li>"
+    "Também é o máximo quando há problema em uma citação, dose sem fonte, resposta direta sem citação ou sem uma dessas fontes mais fortes.</li>"
     "<li><b>Baixa:</b> as fontes quase não tratam do ponto principal ou a resposta direta não tem fonte.</li></ul>"
     "<p>A IA escolhe o nível. O app confere as fontes e pode baixá-lo, mas nunca aumentá-lo.</p></details>"
 )
@@ -542,7 +596,9 @@ def render_answer(answer: str, key: str, sources: Optional[List[Dict[str, Any]]]
     if parts["direct"]:
         with st.container(key=f"direct_{key}"):
             st.markdown('<div class="om-direct-label">Resposta direta</div>', unsafe_allow_html=True)
-            st.markdown(_style_citations(parts["direct"]), unsafe_allow_html=True)
+            # Gabarito e alerta em linhas próprias (uma quebra simples é ignorada no Markdown)
+            direct = re.sub(r"(?m)^(\*\*Gabarito.*)\n(?=\S)|\n(?=⚠️)", r"\1\n\n", parts["direct"])
+            st.markdown(_style_citations(direct), unsafe_allow_html=True)
     if parts["rest"]:
         annotated = _annotate_quotes(parts["rest"], checks)
         st.markdown(_render_check_badges(_style_citations(annotated), checks), unsafe_allow_html=True)

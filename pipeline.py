@@ -9,6 +9,8 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from exam import is_exam_question
+
 CACHE_TTL_SECONDS = 6 * 3600
 _MAX_ITEMS = 300
 _lock = threading.Lock()
@@ -19,7 +21,9 @@ _answer_cache: Dict[Tuple, Tuple[float, str, str]] = {}
 def _history_key(history: Optional[List[Dict[str, Any]]]) -> Tuple:
     if not history:
         return ()
-    return tuple((m.get("role"), (m.get("content") or "")[:300]) for m in history[-4:])
+    # Conteúdo inteiro: duas questões com o mesmo começo não podem dividir a resposta de um "por quê?".
+    # As 8 mensagens são as mesmas que vão para a IA (format_history).
+    return tuple((m.get("role"), m.get("content") or "") for m in history[-8:])
 
 
 def _get(cache: Dict, key: Tuple):
@@ -61,7 +65,7 @@ def search(
             question=question, source_filter=source_filter, api_key=api_key,
             max_articles=5, local_rag=rag, history=history, quota=quota,
         )
-        chunks = data.get("chunks", []) or rag.search_relevant_excerpts(question, top_k=4)
+        chunks = data.get("chunks", [])
         result = {
             "chunks": chunks,
             "keywords": data.get("keywords"),
@@ -70,15 +74,11 @@ def search(
         }
     else:
         plan = academic.build_search_plan(question, api_key=api_key, history=history, quota=quota)
-        chunks = rag.search_relevant_excerpts(
-            f"{plan.get('core_question') or question} {plan['pt_clean']}",
-            top_k=6,
-            extra_terms=f"{plan['en_broad']} {plan.get('en_synonyms', '')}",
-        )
+        chunks = academic.search_library_by_topic(rag, plan)
         result = {
             "chunks": chunks,
             "keywords": f"EN: {plan['en_broad']} | PT: {plan['pt_clean']}",
-            "intent": None,
+            "intent": "Questão de prova" if is_exam_question(question) else None,
             "articles_found": 0,
         }
     result["seconds"] = round(time.time() - start, 1)

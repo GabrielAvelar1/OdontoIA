@@ -158,11 +158,13 @@ def check_quotes(answer: str, sources: List[Dict[str, Any]]) -> List[Dict[str, A
     return results
 
 
-def summarize(results: List[Dict[str, Any]]) -> Dict[str, int]:
+def summarize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
     ok = sum(1 for r in results if r["status"] in ("exato", "parecido"))
     return {
         "total": len(results),
         "ok": ok,
+        # Fontes que têm pelo menos um trecho conferido
+        "quoted": sorted({r["fn"] for r in results if r["status"] in ("exato", "parecido") and r["fn"]}),
         "wrong_source": sum(1 for r in results if r["status"] == "outra"),
         "altered": sum(1 for r in results if r["status"] == "alterado"),
         "missing": sum(1 for r in results if r["status"] == "ausente"),
