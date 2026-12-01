@@ -114,6 +114,19 @@ class AppTests(unittest.TestCase):
         self.assertTrue(self.saved[-1]["weaker_model"])
         self.store.assert_not_called()
 
+    def test_busca_parcial_tem_aviso_que_fica_salvo_com_a_resposta(self):
+        def notices():
+            return [c.value for c in self.app.caption if "Busca parcial" in c.value]
+
+        self.app.chat_input[0].set_value("pergunta").run()
+        self.assertEqual(notices(), [])
+        self.search.return_value = {**self.search.return_value, "problems": ["Europe PMC", "planejador"]}
+        self.app.chat_input[0].set_value("outra").run()
+        self.assertFalse(self.app.exception)
+        self.assertEqual(len(notices()), 1)
+        self.assertIn("Europe PMC, planejador", notices()[0])
+        self.assertEqual(self.saved[-1]["search_problems"], ["Europe PMC", "planejador"])
+
     def test_salvar_o_cookie_nao_muda_as_abas_de_lugar(self):
         # Se a posição muda, as abas antigas aparecem embaixo da pergunta até a resposta terminar
         def tabs_position():

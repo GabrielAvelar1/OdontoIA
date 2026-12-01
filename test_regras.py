@@ -10,7 +10,7 @@ import openai
 import llm_service
 import pipeline
 import usage_tracker
-from academic_search_service import AcademicSearchService
+from academic_search_service import PLANNER_TIMEOUT_SECONDS, AcademicSearchService
 from citation_check import check_quotes
 from evidence import is_retracted
 from rag_engine import OdontoRAG
@@ -226,7 +226,9 @@ class CotaTests(unittest.TestCase):
             # Com a chave da própria pessoa, não gasta nem consulta os usos do site
             self.reserve.reset_mock()
             AcademicSearchService().build_search_plan("dose", api_key="chave-da-pessoa", quota=Quota(USER))
-            client.assert_called_once_with(api_key="chave-da-pessoa")
+            client.assert_called_once()
+            self.assertEqual(client.call_args.kwargs["api_key"], "chave-da-pessoa")
+            self.assertEqual(client.call_args.kwargs["http_options"].timeout, PLANNER_TIMEOUT_SECONDS * 1000)
             self.reserve.assert_not_called()
 
     def test_sem_cota_a_resposta_nao_chama_o_gemini(self):

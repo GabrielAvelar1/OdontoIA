@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import threading
+import time
 import unicodedata
 from typing import List, Dict, Any, Optional, Set
 from pypdf import PdfReader
@@ -39,6 +41,11 @@ SYNONYM_EXPANSIONS = {
     "biopsia": ["incisional", "excisional", "formol", "lesao", "estomatologia"]
 }
 
+CORPUS_CHECK_SECONDS = 60  # de quanto em quanto tempo confere se o acervo mudou fora deste servidor
+# Uma versão antiga salvava este "resumo" criado pelo site, que não existe no artigo: não pode ser citado
+FAKE_ABSTRACT = "Artigo científico brasileiro intitulado:"
+
+
 def normalize_text(text: str) -> str:
     """Remove acentos e converte para minúsculas para comparação lexical híbrida."""
     if not text:
@@ -67,6 +74,15 @@ def extract_search_tokens(query: str) -> List[str]:
 
 
 class OdontoRAG:
+    corpus_version = 0  # muda quando o acervo ou a lista de retratados muda (faz parte da chave do cache de buscas)
+    _corpus_cache: Optional[Dict[str, Any]] = None
+    _corpus_lock = threading.Lock()
+
+    def _corpus_changed(self) -> None:
+        with self._corpus_lock:
+            self.corpus_version += 1
+            self._corpus_cache = None
+
     def __init__(self, use_supabase: Optional[bool] = None):
         self.embedding_fn = embedding_functions.DefaultEmbeddingFunction()
         self.use_supabase = supabase_store.is_enabled() if use_supabase is None else use_supabase
@@ -218,6 +234,7 @@ class OdontoRAG:
                 metadatas=metadatas,
                 ids=ids
             )
+            self._corpus_changed()
         return len(documents)
 
     def add_article(self, article: Dict[str, Any], chunks: List[Dict[str, Any]], collection: str = "acervo", record: bool = True) -> int:
@@ -270,6 +287,7 @@ class OdontoRAG:
             metadatas=metadatas,
             ids=ids
         )
+        self._corpus_changed()
 
         if record:
             self._record_indexed_article(article, len(documents))
@@ -307,23 +325,32 @@ class OdontoRAG:
 
     def _load_corpus(self) -> Dict[str, Any]:
         """Mantém em memória textos, metadados e vetores do acervo (recarrega quando o acervo muda)."""
+        cache, version = self._corpus_cache, self.corpus_version
+        if cache and time.monotonic() - cache["checked"] < CORPUS_CHECK_SECONDS:
+            return cache
         count = self.collection.count()
-        cache = getattr(self, "_corpus_cache", None)
         if cache and cache["count"] == count:
+            cache["checked"] = time.monotonic()
             return cache
         import numpy as np
         data = self.collection.get(include=["documents", "metadatas", "embeddings"])
         emb = np.array(data["embeddings"], dtype=np.float32) if count else np.zeros((0, 384), dtype=np.float32)
         if len(emb):
             emb /= np.linalg.norm(emb, axis=1, keepdims=True) + 1e-9
-        self._corpus_cache = {
+        loaded = {
             "count": count,
+            "checked": time.monotonic(),
             "docs": data["documents"],
             "metas": data["metadatas"],
             "norm": [normalize_text(d + " " + (m or {}).get("title", "")) for d, m in zip(data["documents"], data["metadatas"])],
             "emb": emb,
         }
-        return self._corpus_cache
+        with self._corpus_lock:
+            if version == self.corpus_version:  # se o acervo mudou durante a leitura, a próxima busca lê de novo
+                if cache:
+                    self.corpus_version += 1  # mudou fora deste servidor
+                self._corpus_cache = loaded
+        return loaded
 
     def search_relevant_excerpts(self, query: str, top_k: int = 5, extra_terms: str = "") -> List[Dict[str, Any]]:
         """
@@ -336,18 +363,21 @@ class OdontoRAG:
         Peso das fontes: Biblioteca de Referência sobe; Compêndio (síntese escrita por IA) desce.
         """
         import numpy as np
-        if self.collection.count() == 0:
+        corpus = self._load_corpus()
+        if not corpus["docs"]:
             self.ensure_seed_library()
-            if self.collection.count() == 0:
+            self._corpus_changed()
+            corpus = self._load_corpus()
+            if not corpus["docs"]:
                 return []
 
-        corpus = self._load_corpus()
         q_vec = np.array(self.embedding_fn([f"{query} {extra_terms}".strip()])[0], dtype=np.float32)
         q_vec /= np.linalg.norm(q_vec) + 1e-9
         cos = corpus["emb"] @ q_vec
         # Mesma escala de antes: distância L2² entre vetores normalizados = 2 - 2·cos
         vector_scores = 1.0 / (1.0 + np.maximum(0.0, 2.0 - 2.0 * cos))
 
+        # Palavras genéricas ("tratamento") contam aqui: sem elas, trechos úteis de diretrizes saíram da seleção
         roots = [token_root(t) for t in extract_search_tokens(f"{query} {extra_terms}")]
         roots = list(dict.fromkeys(r for r in roots if r))
         lexical_scores = np.zeros(len(corpus["docs"]), dtype=np.float32)
@@ -372,7 +402,7 @@ class OdontoRAG:
             if len(candidates) == top_k:
                 break
             meta = corpus["metas"][i] or {}
-            if in_retracted(meta, self.retracted):
+            if in_retracted(meta, self.retracted) or FAKE_ABSTRACT in corpus["docs"][i][:200]:
                 continue
             candidates.append({
                 "text": corpus["docs"][i],
@@ -384,6 +414,7 @@ class OdontoRAG:
                 "journal": meta.get("journal", ""),
                 "year": meta.get("year", ""),
                 "doi": meta.get("doi", ""),
+                "pmid": meta.get("pmid", ""),
                 "url": meta.get("url", ""),
                 "repo_badge": meta.get("repo_badge", "📘 Compêndio/Livro"),
                 "evidence_level": meta.get("evidence_level", ""),
@@ -401,7 +432,10 @@ class OdontoRAG:
             if meta and meta.get("doc_type") == "article":
                 unique[(meta.get("pmid"), meta.get("doi"))] = meta
         # Soma ao que já se sabia: uma falha de rede não pode devolver um retratado às buscas
-        self.retracted |= academic.find_retracted(list(unique.values()))
+        found = academic.find_retracted(list(unique.values()))
+        if found - self.retracted:
+            self.retracted |= found
+            self._corpus_changed()
 
     def get_stats(self) -> Dict[str, Any]:
         """Retorna estatísticas sobre o acervo indexado."""
@@ -429,7 +463,7 @@ class OdontoRAG:
             for k in range(0, len(to_delete), 200):
                 self.collection.delete(ids=to_delete[k:k + 200])
             supabase_store.clear_saved_articles()
-            self._corpus_cache = None
+            self._corpus_changed()
             self.ensure_seed_library()
             return
         self.chroma_client.delete_collection("acervo_odontologia")
@@ -440,4 +474,5 @@ class OdontoRAG:
         )
         if os.path.exists(INDEXED_ARTICLES_FILE):
             os.remove(INDEXED_ARTICLES_FILE)
+        self._corpus_changed()
         self.ensure_seed_library()

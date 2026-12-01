@@ -8,7 +8,7 @@ import urllib.error
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable, List, Dict, Any, Optional, Set, Tuple
 from evidence import classify as classify_evidence, in_retracted, is_retracted, normalize_doi, ranking_bonus
 from exam import is_exam_question
@@ -31,7 +31,13 @@ PT_CONVERSATIONAL_STOPWORDS = {
     "entre", "deve", "ser", "sao", "foi", "esta", "este", "isso", "aquele", "com",
     "sem", "por", "que", "quando", "onde", "segundo", "literatura", "artigos",
     "existe", "existem", "diferenca", "melhor", "pior", "pode", "podem", "fale",
-    "explique", "descreva", "queria", "saber", "sobre", "protocolo", "conduta"
+    "explique", "descreva", "queria", "saber", "sobre", "protocolo", "conduta",
+    # Comandos de prova: sem o planejador, ocupariam o lugar do assunto na busca
+    "assinale", "marque", "julgue", "indique", "considere", "alternativa", "alternativas", "afirmativa",
+    "afirmativas", "assertiva", "assertivas", "afirmacao", "afirmacoes", "questao", "enunciado", "item", "itens",
+    "correta", "corretas", "correto", "corretos", "incorreta", "incorretas", "incorreto", "incorretos",
+    "verdadeira", "verdadeiras", "verdadeiro", "verdadeiros", "falsa", "falsas", "falso", "falsos",
+    "seguinte", "seguintes", "seguir", "exceto", "respeito"
 }
 
 # Dicionário ampliado de tradução clínica PT -> EN (MeSH e termos livres)
@@ -117,11 +123,13 @@ HIGH_VALUE_SECTION_KEYWORDS = [
     "conclusao", "discussao", "tecnica", "conduta"
 ]
 
-DENTAL_MARKERS = [
-    "dent", "odont", "oral", "tooth", "teeth", "molar", "pulp", "periodont", "gingiv",
-    "endodont", "maxill", "mandib", "implant", "caries", "enamel", "orthodont", "bucal",
-    "boca", "alveol", "inferior alveolar", "stomatol", "estomatol", "exodont"
-]
+# Começos de palavra (sem acento): "dent" acha "dental", mas não "student"; "oral" é a palavra inteira, por causa
+# de "behavioral". "Implant" e "alveol" sozinhos também são do coração e do pulmão.
+DENTAL_MARKERS = re.compile(
+    r"odont|maxil|\b(?:dent|edent|interdent|oral\b|intraoral|tooth|teeth|molar|premolar|pulp|gengiv|gingiv|"
+    r"mandib|submandib|temporomandib|carie|cariog|carios|enamel|esmalte|bucal|bucais|buccal|boca|stomat|estomat|"
+    r"peri-?implant|osseointegr|osteointegr|alveolite|alveolar (?:bone|ridge|osteitis|nerve|socket))"
+)
 
 # O NCBI aceita 3 pedidos por segundo (10 com chave). O limite vale para o servidor inteiro: com vários
 # alunos ao mesmo tempo, os pedidos esperam a vez em vez de serem recusados. A folga cobre atrasos da rede.
@@ -174,23 +182,36 @@ procedimento efeito uso bucal dente odontologia odontologico odontologica diagno
 cirurgia cirurgico adulto crianca reacao agudo cronico maximo maxima minimo minima tipo classe caracteristicas
 etiologia definicao
 """.split())
+
+
+def is_generic(word: str) -> bool:
+    return word in _GENERIC_TERMS or word.rstrip("s") in _GENERIC_TERMS
+
+
 MIN_TERM_COVERAGE = 0.4
 MIN_SIMILARITY = 0.3
+PLANNER_TIMEOUT_SECONDS = 20  # o planejador é só o começo da busca: se demorar, vale usar as regras
+
+# Falhas que deixam a busca incompleta: o app avisa, e o cache guarda por menos tempo ou não guarda
+PLANNER, RETRACTION_CHECK, FULL_TEXT, LIBRARY = "planejador", "conferência de retratações", "texto completo", "acervo"
 
 
-def _shared_terms(text: str, query: str) -> Tuple[int, int]:
-    """Quantos termos específicos da busca aparecem no texto, e quantos ela tem."""
+def _report(problems: Optional[Set[str]], name: str, error: Any) -> None:
+    print(f"Falha na busca ({name}): {error}")
+    if problems is not None:
+        problems.add(name)
+
+
+def _shared_terms(text: str, query: str) -> Tuple[Set[str], int]:
+    """Quais termos específicos da busca aparecem no texto, e quantos ela tem (o plural é a mesma palavra)."""
     def words(value: str) -> Set[str]:
         return {w for w in re.findall(r"[a-z0-9]+", normalize_str(value)) if len(w) > 2}
 
-    def generic(word: str) -> bool:
-        return word in _GENERIC_TERMS or word.rstrip("s") in _GENERIC_TERMS
-
     found = words(text)
-    terms = {t for t in words(query) if not generic(t)}
+    terms = {t for t in words(query) if not is_generic(t)}
     # Termos longos aceitam outra terminação (sealant/sealants, periodontite/periodontites)
-    hits = sum(1 for t in terms if t in found or (len(t) > 5 and any(w.startswith(t[:-2]) for w in found)))
-    return hits, len(terms)
+    hits = {t.rstrip("s") for t in terms if t in found or (len(t) > 5 and any(w.startswith(t[:-2]) for w in found))}
+    return hits, len({t.rstrip("s") for t in terms})
 
 
 def _is_related(text: str, plan: Dict[str, Any], similarity: Optional[float] = None) -> bool:
@@ -201,16 +222,18 @@ def _is_related(text: str, plan: Dict[str, Any], similarity: Optional[float] = N
     """
     if similarity is not None and similarity < MIN_SIMILARITY:
         return False
-    if not plan.get("planned"):
-        return True  # sem o planejador, os termos podem não estar traduzidos: não dá para exigi-los
     results = [_shared_terms(text, plan.get(key, "")) for key in ("en_broad", "pt_clean")]
     if not any(total for _, total in results):
         return True  # a busca só tem palavras genéricas
+    if not plan.get("planned"):
+        # Os termos podem não estar traduzidos, então não dá para exigir vários. Mas um artigo sem nenhum deles
+        # só passaria por ser de odontologia. No acervo, vale a semelhança conferida acima.
+        return similarity is not None or any(hits for hits, _ in results)
     if similarity is not None:
-        return any(total and hits / total >= MIN_TERM_COVERAGE for hits, total in results)
-    # Artigo: sinônimos contam, porque a base também busca por eles
+        return any(total and len(hits) / total >= MIN_TERM_COVERAGE for hits, total in results)
+    # Artigo: sinônimos contam, mas a mesma palavra nos termos e nos sinônimos vale uma vez só
     extra, _ = _shared_terms(text, plan.get("en_synonyms", ""))
-    return any(total and hits + extra >= min(2, total) for hits, total in results)
+    return any(total and len(hits | extra) >= min(2, total) for hits, total in results)
 
 
 def normalize_str(text: str) -> str:
@@ -218,6 +241,44 @@ def normalize_str(text: str) -> str:
         return ""
     nfkd = unicodedata.normalize("NFKD", text.lower())
     return "".join([c for c in nfkd if not unicodedata.combining(c)])
+
+def _article_ids(article: Dict[str, Any]) -> Set[str]:
+    return {i for i in (str(article.get("pmid") or ""), normalize_doi(article.get("doi"))) if i}
+
+
+def _same_article(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Compara PMID e DOI. Se não houver como (um só tem PMID e o outro só DOI), compara título completo e ano."""
+    pairs = [(str(a.get("pmid") or ""), str(b.get("pmid") or "")),
+             (normalize_doi(a.get("doi")), normalize_doi(b.get("doi")))]
+    compared = [x == y for x, y in pairs if x and y]
+    if compared:
+        return any(compared)
+    titles = [re.sub(r"[^a-z0-9]+", " ", normalize_str(x.get("title", ""))).strip() for x in (a, b)]
+    years = [int(y) for y in (str(x.get("year") or "")[:4] for x in (a, b)) if y.isdigit()]
+    # Títulos curtos ("Oral lichen planus") se repetem em artigos diferentes
+    return titles[0] == titles[1] and len(titles[0]) >= 20 and (len(years) < 2 or abs(years[0] - years[1]) <= 1)
+
+
+def _merge_duplicates(articles: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Junta as cópias do mesmo artigo. Vale a primeira, completada com o que só as outras informam."""
+    merged: List[Dict[str, Any]] = []
+    for art in articles:
+        art = dict(art)
+        # A cópia nova pode ligar duas que pareciam diferentes (uma só com PMID e outra só com DOI)
+        same = [m for m in merged if _same_article(m, art)]
+        if not same:
+            merged.append(art)
+            continue
+        base = same[0]
+        for other in same[1:] + [art]:
+            retracted = is_retracted(base) or is_retracted(other)
+            for field, value in other.items():
+                if not base.get(field):
+                    base[field] = value
+            base["is_retracted"] = retracted
+        merged = [m for m in merged if not any(m is dup for dup in same[1:])]
+    return merged
+
 
 def clean_portuguese_keywords(pt_query: str) -> str:
     """Remove palavras conversacionais ('Qual o passo a passo de uma...') mantendo apenas substantivos e termos clínicos."""
@@ -325,7 +386,8 @@ class AcademicSearchService:
             try:
                 from google import genai
                 from google.genai import types
-                client = genai.Client(api_key=key)
+                client = genai.Client(
+                    api_key=key, http_options=types.HttpOptions(timeout=PLANNER_TIMEOUT_SECONDS * 1000))
                 history_block = f"Histórico recente (use só para entender perguntas de acompanhamento):\n{history_text}\n\n" if history_text else ""
                 exam_block = """
 - "topics": a dúvida é uma questão de prova. Liste de 1 a 5 assuntos que precisam de buscas separadas para julgar TODAS as afirmativas ou alternativas, cada um como {"en": "2 a 4 termos em INGLÊS", "pt": "2 a 4 termos em PORTUGUÊS"}. Junte itens do mesmo assunto. Busque o conceito que permite julgar o item (ex.: causa da síndrome de Stevens-Johnson), sem supor que a afirmativa é verdadeira.""" if is_exam_question(question) else ""
@@ -397,7 +459,8 @@ Responda um JSON com os campos:
     # -------------------------------------------------------------
     # 1. BUSCA PUBMED / PMC (MULTI-PASS COM RELEVÂNCIA E FALLBACK)
     # -------------------------------------------------------------
-    def search_pubmed(self, query: str, max_results: int = 3, study_type: str = "all_evidence", intent: str = "evidence") -> List[Dict[str, Any]]:
+    def search_pubmed(self, query: str, max_results: int = 3, study_type: str = "all_evidence", intent: str = "evidence",
+                      problems: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
         en_query = query.strip()
 
         # Constrói passes de busca em cascata (do mais específico para o mais abrangente)
@@ -458,7 +521,7 @@ Responda um JSON com os campos:
                         id_list = id_list[:max_results]
                         break
             except Exception as e:
-                print(f"Erro PubMed Search pass: {e}")
+                _report(problems, "PubMed", e)
 
         if not id_list:
             return []
@@ -503,7 +566,7 @@ Responda um JSON com os campos:
                         "pubtypes": item.get("pubtype", []),
                     })
         except Exception as e:
-            print(f"Erro PubMed Summary: {e}")
+            _report(problems, "PubMed", e)
 
         # Busca os resumos de todos os artigos numa única chamada (usados no ranqueamento e no contexto)
         if articles:
@@ -531,14 +594,15 @@ Responda um JSON com os campos:
                     if a["pmid"] in abstracts:
                         a["abstract"] = abstracts[a["pmid"]]
             except Exception as e:
-                print(f"Erro PubMed Abstracts: {e}")
+                _report(problems, "PubMed", e)
 
         return articles
 
     # -------------------------------------------------------------
     # 2. BUSCA EUROPE PMC (EMBL-EBI — ORDENADA POR RELEVÂNCIA)
     # -------------------------------------------------------------
-    def search_europe_pmc(self, query: str, max_results: int = 3, study_type: str = "all_evidence", intent: str = "evidence") -> List[Dict[str, Any]]:
+    def search_europe_pmc(self, query: str, max_results: int = 3, study_type: str = "all_evidence", intent: str = "evidence",
+                      problems: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
         en_query = query.strip()
         # Busca inicial com foco em artigos com resumo e acesso aberto ordenados por relevância
         epmc_passes = [
@@ -559,7 +623,7 @@ Responda um JSON com os campos:
             req = urllib.request.Request(url, headers={"User-Agent": "OdontoMind-TCC/2.0"})
 
             try:
-                with _urlopen(req, timeout=6) as resp:
+                with _urlopen(req, timeout=6) as resp:  # 10 s não ajudou (medido em 01/12/2026)
                     data = json.loads(resp.read().decode())
                     results = data.get("resultList", {}).get("result", [])
                     for item in results:
@@ -595,7 +659,7 @@ Responda um JSON com os campos:
                         articles = articles[:max_results]
                         break
             except Exception as e:
-                print(f"Erro Europe PMC: {e}")
+                _report(problems, "Europe PMC", e)
                 break  # lenta ou fora do ar: tentar de novo só dobraria a espera
 
         return articles
@@ -603,7 +667,8 @@ Responda um JSON com os campos:
     # -------------------------------------------------------------
     # 3. BUSCA SCIELO / PERIÓDICOS BRASILEIROS (OPENALEX COM TERMOS LIMPOS)
     # -------------------------------------------------------------
-    def search_scielo_brasil(self, pt_clean_query: str, en_query: str = "", max_results: int = 3, max_passes: int = 3) -> List[Dict[str, Any]]:
+    def search_scielo_brasil(self, pt_clean_query: str, en_query: str = "", max_results: int = 3, max_passes: int = 3,
+                             problems: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
         """
         Busca artigos brasileiros e em língua portuguesa (SciELO, USP, UNESP, UNICAMP, SBPqO) na OpenAlex,
         usando palavras-chave limpas (sem stopwords conversacionais como 'Qual o passo a passo...').
@@ -647,7 +712,8 @@ Responda um JSON com os campos:
                             continue
                         abstract = reconstruct_inverted_index_abstract(work.get("abstract_inverted_index"))
                         title = work.get("display_name", "")
-                        if not abstract and not title:
+                        # Sem resumo não há texto para citar: só o título não comprova nada
+                        if not abstract or not title:
                             continue
 
                         seen_ids.add(work_id)
@@ -674,8 +740,8 @@ Responda um JSON com os campos:
                             "year": year,
                             "doi": doi,
                             "url": url_art,
-                            "abstract": abstract or f"Artigo científico brasileiro intitulado: {title}, publicado em {journal_name} ({year}).",
-                            "has_full_text": True,
+                            "abstract": abstract,
+                            "has_full_text": False,  # o app não baixa o texto completo desta base
                             "is_retracted": bool(work.get("is_retracted")),
                         })
                         if len(articles) >= max_results:
@@ -683,7 +749,7 @@ Responda um JSON com os campos:
                 if len(articles) >= max_results:
                     break
             except Exception as e:
-                print(f"Erro SciELO/OpenAlex: {e}")
+                _report(problems, "SciELO/OpenAlex", e)
                 break  # no limite de pedidos, insistir piora
 
         return articles
@@ -699,18 +765,22 @@ Responda um JSON com os campos:
         study_type: str = "all_evidence",
         api_key: Optional[str] = None,
         plan: Optional[Dict[str, str]] = None,
-        quota: Any = None
+        quota: Any = None,
+        problems: Optional[Set[str]] = None
     ) -> List[Dict[str, Any]]:
         """
         Executa busca em paralelo nas 3 bases (PubMed, Europe PMC, SciELO).
         Recebe `plan` já pronto para não chamar o planejador duas vezes.
         """
         plan = plan or self.build_search_plan(query, api_key=api_key, quota=quota)
-        articles = self._collect_candidates(plan, source_filter, max_per_source, study_type)
-        return self._clean_candidates(articles, self.find_retracted(articles))
+        if problems is not None and not plan.get("planned"):
+            problems.add(PLANNER)
+        articles = self._collect_candidates(plan, source_filter, max_per_source, study_type, problems)
+        return self._clean_candidates(articles, self.find_retracted(articles, problems))
 
     def _collect_candidates(
-        self, plan: Dict[str, Any], source_filter: str, max_per_source: int, study_type: str = "all_evidence"
+        self, plan: Dict[str, Any], source_filter: str, max_per_source: int, study_type: str = "all_evidence",
+        problems: Optional[Set[str]] = None
     ) -> List[Dict[str, Any]]:
         en_query = plan["en_broad"]
         pt_clean = plan["pt_clean"]
@@ -722,43 +792,36 @@ Responda um JSON com os campos:
             future_to_source = {}
 
             if source_filter in ["all", "international", "pubmed"]:
-                future_to_source[executor.submit(self.search_pubmed, en_query, max_per_source, study_type, intent)] = "pubmed"
+                future_to_source[executor.submit(self.search_pubmed, en_query, max_per_source, study_type, intent, problems)] = "PubMed"
 
             if source_filter in ["all", "international", "europe_pmc"]:
-                future_to_source[executor.submit(self.search_europe_pmc, en_query, max_per_source, study_type, intent)] = "europe_pmc"
+                future_to_source[executor.submit(self.search_europe_pmc, en_query, max_per_source, study_type, intent, problems)] = "Europe PMC"
 
             if source_filter in ["all", "scielo"]:
-                future_to_source[executor.submit(self.search_scielo_brasil, pt_clean, en_query, max_per_source, plan.get("max_passes", 3))] = "scielo"
+                future_to_source[executor.submit(self.search_scielo_brasil, pt_clean, en_query, max_per_source, plan.get("max_passes", 3), problems)] = "SciELO/OpenAlex"
 
-            for future in as_completed(future_to_source):
+            # Sempre na mesma ordem (PubMed, Europe PMC, SciELO): ela decide qual cópia de um repetido é a principal
+            for future, name in future_to_source.items():
                 try:
-                    arts = future.result()
-                    all_articles.extend(arts)
+                    all_articles.extend(future.result())
                 except Exception as err:
-                    print(f"Erro na busca: {err}")
+                    _report(problems, name, err)
 
         return all_articles
 
     def _clean_candidates(self, all_articles: List[Dict[str, Any]], retracted: Set[str]) -> List[Dict[str, Any]]:
         """Tira retratados (uma base pode marcar antes da outra) e repetidos, e classifica a evidência."""
-        all_articles = [a for a in all_articles if not in_retracted(a, retracted) and not is_retracted(a)]
+        # Junta antes de tirar os retratados: se uma cópia foi retratada, todas saem
+        all_articles = [a for a in _merge_duplicates(all_articles)
+                        if not in_retracted(a, retracted) and not is_retracted(a)]
 
         for art in all_articles:
             rank, label = classify_evidence(art.get("pubtypes", []), art.get("journal", ""), art.get("title", ""))
             art["evidence_rank"], art["evidence_level"] = rank, label
 
-        # Deduplicação por DOI ou título normalizado (Padrão ECC)
-        seen_keys = set()
-        unique_articles = []
-        for art in all_articles:
-            key = (art.get("doi") or normalize_str(art.get("title", ""))[:40]).strip()
-            if key and key not in seen_keys:
-                seen_keys.add(key)
-                unique_articles.append(art)
+        return all_articles
 
-        return unique_articles
-
-    def find_retracted(self, articles: List[Dict[str, Any]]) -> Set[str]:
+    def find_retracted(self, articles: List[Dict[str, Any]], problems: Optional[Set[str]] = None) -> Set[str]:
         """
         PMIDs e DOIs dos artigos da lista que foram retratados, segundo o PubMed e a OpenAlex.
         Se uma base falhar, vale o que a outra informou.
@@ -790,7 +853,7 @@ Responda um JSON com os campos:
                 try:
                     found.update(future.result())
                 except Exception as e:
-                    print(f"Aviso: não foi possível conferir retratações em uma das bases: {e}")
+                    _report(problems, RETRACTION_CHECK, e)
 
         # O mesmo artigo pode ter só PMID em uma base e só DOI em outra: guarda os dois
         for art in articles:
@@ -802,7 +865,7 @@ Responda um JSON com os campos:
     # -------------------------------------------------------------
     # 5. EXTRAÇÃO DE CHUNKS E RERANKING CLÍNICO DE ARTIGO COMPLETO
     # -------------------------------------------------------------
-    def fetch_article_content(self, article: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def fetch_article_content(self, article: Dict[str, Any], problems: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
         """Extrai o texto completo (PMC XML) e o resumo estruturado de qualquer base."""
         chunks = []
         pmcid = article.get("pmcid")
@@ -829,8 +892,8 @@ Responda um JSON com os campos:
                                 "section": f"Abstract - {label.capitalize()}",
                                 "text": text
                             })
-            except Exception:
-                pass
+            except Exception as e:
+                _report(problems, "PubMed", e)
 
         # 2. Se tem texto completo no PMC (PubMed Central), extrai as seções do corpo do artigo
         if pmcid:
@@ -873,8 +936,8 @@ Responda um JSON com os campos:
                                 if i + step >= len(words):
                                     break
                                 i += (step - 50)
-            except Exception:
-                pass
+            except Exception as e:
+                _report(problems, FULL_TEXT, e)
 
         return chunks
 
@@ -957,7 +1020,7 @@ Responda um JSON com os campos:
             score += ranking_bonus(art.get("evidence_rank", 0))
             # Prioriza literatura odontológica e rebaixa artigos de outras áreas (dermatologia, anestesia geral...)
             blob = normalize_str(f"{art.get('title', '')} {art.get('abstract', '')} {art.get('journal', '')}")
-            score += 0.3 if any(d in blob for d in DENTAL_MARKERS) else -0.5
+            score += 0.3 if DENTAL_MARKERS.search(blob) else -0.5
             art["relevance"] = round(score, 3)
             scored.append(art)
 
@@ -1000,7 +1063,20 @@ Responda um JSON com os campos:
 
     @staticmethod
     def _unique_chunks(chunks: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        return list({c["text"]: c for c in chunks}.values())
+        """Tira textos repetidos. No mesmo artigo, se um trecho contém o outro, fica o texto maior na 1ª posição."""
+        unique: List[Tuple[str, Dict[str, Any]]] = []
+        for chunk in chunks:
+            # O acervo guarda "[SEÇÃO] texto"; a busca ao vivo, só o texto
+            text = re.sub(r"\s+", " ", re.sub(r"^\[[^\]]*\]\s*", "", chunk["text"])).strip()
+            same = [i for i, (other, c) in enumerate(unique) if text == other or (
+                (text in other or other in text) and _article_ids(chunk) & _article_ids(c))]
+            if not same:
+                unique.append((text, chunk))
+            elif len(text) > max(len(unique[i][0]) for i in same):
+                best = {**unique[same[0]][1], "text": chunk["text"], "page": chunk.get("page", "")}
+                unique[same[0]] = (text, best)
+                unique = [u for i, u in enumerate(unique) if i not in same[1:]]
+        return [chunk for _, chunk in unique]
 
     def live_multi_search_and_prepare_context(
         self,
@@ -1021,6 +1097,7 @@ Responda um JSON com os campos:
         4. Junta trechos dos artigos e do Compêndio local e mantém só os mais relevantes para o núcleo da pergunta.
         """
         plan = self.build_search_plan(question, api_key=api_key, history=history, quota=quota)
+        problems: Set[str] = set() if plan.get("planned") else {PLANNER}
         core_question = plan.get("core_question") or question
         en_keywords = plan["en_broad"]
         pt_keywords = plan["pt_clean"]
@@ -1036,8 +1113,9 @@ Responda um JSON com os campos:
             source_filter = "international"
 
         with ThreadPoolExecutor(max_workers=len(plans)) as executor:
-            groups = list(executor.map(lambda p: self._collect_candidates(p, source_filter, per_source), plans))
-        retracted = self.find_retracted([a for group in groups for a in group])
+            groups = list(executor.map(
+                lambda p: self._collect_candidates(p, source_filter, per_source, problems=problems), plans))
+        retracted = self.find_retracted([a for group in groups for a in group], problems)
 
         picks = []
         for topic, group in zip(plans, groups):
@@ -1048,12 +1126,14 @@ Responda um JSON com os campos:
         # O mesmo artigo pode servir a dois assuntos: baixa uma vez só
         unique = {a["id"]: a for _, _, arts in picks for a in arts}
         with ThreadPoolExecutor(max_workers=5) as executor:
-            contents = dict(zip(unique, executor.map(self.fetch_article_content, unique.values())))
+            contents = dict(zip(unique, executor.map(
+                lambda a: self.fetch_article_content(a, problems), unique.values())))
 
         selected: List[Dict[str, Any]] = []
         for topic, terms, arts in picks:
-            pool = self._build_pool(topic, terms, arts, contents, local_rag)
-            # Só os trechos que tratam do núcleo da pergunta
+            pool = self._build_pool(topic, terms, arts, contents, local_rag, problems)
+            # Só os trechos que tratam do núcleo da pergunta. Os repetidos saem depois do corte: nos testes, as vagas
+            # que eles deixavam eram ocupadas por trechos mais fracos, às vezes de outro assunto
             pool.sort(key=lambda c: -c.get("_score", 0))
             selected += [c for c in pool if c.get("_score", 0) >= 0.6][:chunks_per_topic] or pool[:chunks_per_topic][:3]
         selected = self._unique_chunks(selected)
@@ -1068,7 +1148,8 @@ Responda um JSON com os campos:
             "intent": "Questão de prova" if is_exam_question(question) else
                       "Protocolo clínico / passo a passo" if intent == "procedural" else "Síntese de evidências",
             "articles": articles,
-            "chunks": selected
+            "chunks": selected,
+            "problems": sorted(problems)
         }
 
     def _build_pool(
@@ -1078,6 +1159,7 @@ Responda um JSON com os campos:
         articles: List[Dict[str, Any]],
         contents: Dict[str, List[Dict[str, Any]]],
         local_rag: Optional[Any],
+        problems: Optional[Set[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Junta e pontua os trechos do acervo e dos artigos sobre um assunto."""
         pool: List[Dict[str, Any]] = []
@@ -1093,7 +1175,7 @@ Responda um JSON com os campos:
                         lex["_score"] *= 0.75  # síntese didática: só entra quando não há fonte melhor
                     pool.append(lex)
             except Exception as e:
-                print(f"Aviso ao consultar RAG local na fusão híbrida: {e}")
+                _report(problems, LIBRARY, e)
 
         # 2. Artigos
         for art in articles:
@@ -1112,6 +1194,7 @@ Responda um JSON com os campos:
                     "journal": art["journal"],
                     "year": art["year"],
                     "doi": art["doi"],
+                    "pmid": art.get("pmid", ""),
                     "url": art["url"],
                     "repo_badge": art["repo_badge"],
                     "evidence_level": art.get("evidence_level", ""),

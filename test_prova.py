@@ -120,7 +120,7 @@ class BuscaPorAssuntoTests(unittest.TestCase):
         topics = [plan("lupus erythematosus"), plan("mucous pemphigoid")]
         full = plan("lupus pemphigoid", topics=topics)
 
-        def collect(p, source_filter, per_source):
+        def collect(p, source_filter, per_source, problems):
             key = p["en_broad"]
             base = {"authors": "", "journal": "", "year": "2020", "url": "", "repo_badge": "x"}
             return [{**base, "id": key, "title": f"{key} review", "abstract": key, "doi": key},
@@ -130,7 +130,7 @@ class BuscaPorAssuntoTests(unittest.TestCase):
                 patch.object(service, "_collect_candidates", side_effect=collect) as collected, \
                 patch.object(service, "find_retracted", return_value=set()) as retracted, \
                 patch.object(service, "fetch_article_content",
-                             side_effect=lambda a: [{"section": "Abstract", "text": f"texto sobre {a['title']}"}]):
+                             side_effect=lambda a, problems: [{"section": "Abstract", "text": f"texto sobre {a['title']}"}]):
             data = service.live_multi_search_and_prepare_context(self.QUESTION)
         self.assertEqual(collected.call_count, 2)
         retracted.assert_called_once()

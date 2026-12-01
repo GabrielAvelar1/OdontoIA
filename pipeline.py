@@ -9,9 +9,11 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from academic_search_service import PLANNER, RETRACTION_CHECK
 from exam import is_exam_question
 
 CACHE_TTL_SECONDS = 6 * 3600
+PARTIAL_TTL_SECONDS = 600  # uma base falhou: evita repetir tudo em seguida, mas ela logo tem outra chance
 _MAX_ITEMS = 300
 _lock = threading.Lock()
 _search_cache: Dict[Tuple, Tuple[float, Dict[str, Any]]] = {}
@@ -29,17 +31,17 @@ def _history_key(history: Optional[List[Dict[str, Any]]]) -> Tuple:
 def _get(cache: Dict, key: Tuple):
     with _lock:
         item = cache.get(key)
-        if item and time.time() - item[0] < CACHE_TTL_SECONDS:
+        if item and time.time() < item[0]:
             return item
         cache.pop(key, None)
         return None
 
 
-def _put(cache: Dict, key: Tuple, *value) -> None:
+def _put(cache: Dict, key: Tuple, *value, ttl: int = CACHE_TTL_SECONDS) -> None:
     with _lock:
         if len(cache) >= _MAX_ITEMS:
             cache.pop(next(iter(cache)))
-        cache[key] = (time.time(), *value)
+        cache[key] = (time.time() + ttl, *value)  # começa com a hora em que vence
 
 
 def search(
@@ -54,7 +56,9 @@ def search(
 ) -> Dict[str, Any]:
     """Busca as fontes da pergunta. mode = 'live' (bases ao vivo + acervo) ou 'acervo' (só acervo local).
     `quota` (usage_tracker.Quota) controla o uso da chave padrão no planejador."""
-    key = (question.strip().lower(), mode, source_filter, _history_key(history))
+    # A versão muda com o acervo: artigo novo aparece, e retratado sai, sem esperar o cache vencer
+    version = getattr(rag, "corpus_version", 0)
+    key = (question.strip().lower(), mode, source_filter, _history_key(history), version)
     cached = _get(_search_cache, key)
     if cached:
         return {**cached[1], "cached": True, "seconds": 0.0}
@@ -71,6 +75,7 @@ def search(
             "keywords": data.get("keywords"),
             "intent": data.get("intent"),
             "articles_found": len(data.get("articles", [])),
+            "problems": data.get("problems", []),
         }
     else:
         plan = academic.build_search_plan(question, api_key=api_key, history=history, quota=quota)
@@ -80,11 +85,14 @@ def search(
             "keywords": f"EN: {plan['en_broad']} | PT: {plan['pt_clean']}",
             "intent": "Questão de prova" if is_exam_question(question) else None,
             "articles_found": 0,
+            "problems": [] if plan.get("planned") else [PLANNER],
         }
     result["seconds"] = round(time.time() - start, 1)
-    # Busca feita sem o planejador (sem cota) é mais fraca: não vai para o cache de todos
-    if result["chunks"] and not (quota and quota.denied):
-        _put(_search_cache, key, {k: v for k, v in result.items() if k != "seconds"})
+    # Sem o planejador, a busca é mais fraca; sem conferir retratações, é menos segura: não vão para o cache de todos
+    problems = set(result["problems"])
+    if result["chunks"] and not (quota and quota.denied) and not problems & {PLANNER, RETRACTION_CHECK}:
+        _put(_search_cache, key, {k: v for k, v in result.items() if k != "seconds"},
+             ttl=PARTIAL_TTL_SECONDS if problems else CACHE_TTL_SECONDS)
     return {**result, "cached": False}
 
 

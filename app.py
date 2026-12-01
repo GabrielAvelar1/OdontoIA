@@ -277,6 +277,11 @@ def history_for_llm():
     return [{"role": m["role"], "content": m["content"]} for m in st.session_state.messages[:-1]]
 
 
+def problems_text(problems):
+    return (f"⚠️ Busca parcial. Falhou, no todo ou em parte: {', '.join(problems)}. Pode haver menos fontes do que "
+            "o normal: confira com atenção ou tente de novo mais tarde.")
+
+
 def meta_items(msg):
     items = []
     if msg.get("mode"):
@@ -311,6 +316,8 @@ with nav_chat:
                 if msg.get("weaker_model"):
                     st.warning("O modelo escolhido não respondeu. Esta resposta é do **Gemini Flash-Lite**, um modelo "
                                "reserva que pode errar mais. Confira com atenção, tente mais tarde ou use a sua chave.")
+                if msg.get("search_problems"):
+                    st.caption(problems_text(msg["search_problems"]))
                 ui.render_answer(msg["content"], key=f"h{i}", sources=msg.get("sources", []))
                 ui.render_meta(meta_items(msg))
                 ui.render_sources(msg.get("sources", []))
@@ -385,6 +392,7 @@ with nav_chat:
                     "articles_found": search.get("articles_found"),
                     "model_used": meta.get("model_used"),
                     "weaker_model": meta.get("weaker_model", False),
+                    "search_problems": search.get("problems", []),
                     "timing": "⚡ resposta em cache" if meta.get("cached") else
                               f"⏱ busca {search['seconds']:.0f} s · resposta {time.time() - t_answer:.0f} s",
                 }
@@ -436,6 +444,7 @@ with nav_coletor:
             st.warning("Por favor, digite um tema para pesquisar.")
         else:
             with st.spinner("Buscando nas bases científicas selecionadas com o Planejador ECC..."):
+                problems = set()
                 results = academic.search_all_sources(
                     query=coletor_query,
                     source_filter=coletor_repo,
@@ -443,8 +452,11 @@ with nav_coletor:
                     study_type="all_evidence",
                     api_key=active_key,
                     quota=Quota(current_user),
+                    problems=problems,
                 )
                 st.session_state.search_results = results
+                if problems:
+                    st.caption(problems_text(sorted(problems)))
                 if not results:
                     st.warning("Nenhum artigo encontrado. Tente termos sinônimos ou selecione 'Todas as Bases'.")
 
