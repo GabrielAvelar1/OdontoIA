@@ -9,7 +9,7 @@ from usage_tracker import Quota, QuotaExceeded, get_today_usage
 import time
 import ui
 import pipeline
-from evidence import in_retracted
+from evidence import access_info, in_retracted
 from reference_library import ensure_reference_library
 import supabase_store
 import auth_ui
@@ -487,6 +487,7 @@ with nav_coletor:
                 st.markdown(f"**Autores:** {art['authors']} | **Revista:** *{art['journal']}* ({art['year']})")
                 badge_doi = f"**DOI:** [{art['doi']}](https://doi.org/{art['doi']})" if art.get("doi") else ""
                 st.markdown(f"**Origem:** `{art['source_repo']}` | {badge_doi}")
+                st.caption(ui.ACCESS_LABELS[access_info(art)["access"]])
 
                 if is_admin and st.button(f"📥 Salvar este Artigo no Acervo Permanente", key=f"btn_save_coletor_{art['id']}"):
                     with st.spinner("Extraindo e salvando no banco vetorial..."):

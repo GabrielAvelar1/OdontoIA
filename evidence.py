@@ -86,3 +86,20 @@ def classify(pubtypes: Iterable[str], journal: str = "", title: str = "") -> Tup
 def ranking_bonus(rank: int) -> float:
     """Peso extra no ranqueamento: evidência mais forte sobe na lista."""
     return {1: 0.6, 2: 0.45, 3: 0.3, 4: 0.15, 5: 0.05, 6: -0.15, 7: -0.25}.get(rank, 0.0)
+
+
+def access_info(article: Dict[str, Any]) -> Dict[str, str]:
+    """
+    Acesso ao texto completo: 'free' (há versão gratuita), 'paid' (a OpenAlex não conhece nenhuma) ou
+    'unknown'. Não diz o que a IA leu: um artigo gratuito pode ter só o resumo entre os trechos.
+    """
+    if article.get("is_oa") or article.get("has_full_text"):
+        pmcid = str(article.get("pmcid") or "")
+        url = f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{pmcid.replace('PMC', '')}/" if pmcid else article.get("oa_url") or ""
+        return {"access": "free", "free_url": url}
+    return {"access": "paid" if article.get("is_oa") is False else "unknown", "free_url": ""}
+
+
+def is_abstract(chunk: Dict[str, Any]) -> bool:
+    """O trecho é do resumo do artigo (e não do texto completo)?"""
+    return chunk.get("doc_type") == "article" and bool(re.match(r"\s*(resumo|abstract)", str(chunk.get("page") or ""), re.I))

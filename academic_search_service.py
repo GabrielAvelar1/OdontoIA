@@ -10,7 +10,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable, List, Dict, Any, Optional, Set, Tuple
-from evidence import classify as classify_evidence, in_retracted, is_retracted, normalize_doi, ranking_bonus
+from evidence import access_info, classify as classify_evidence, in_retracted, is_retracted, normalize_doi, ranking_bonus
 from exam import is_exam_question
 import supabase_store
 from dotenv import load_dotenv
@@ -190,6 +190,7 @@ def is_generic(word: str) -> bool:
 
 MIN_TERM_COVERAGE = 0.4
 MIN_SIMILARITY = 0.3
+FULL_TEXT_BONUS = 0.2
 PLANNER_TIMEOUT_SECONDS = 20  # o planejador é só o começo da busca: se demorar, vale usar as regras
 
 # Falhas que deixam a busca incompleta: o app avisa, e o cache guarda por menos tempo ou não guarda
@@ -259,6 +260,17 @@ def _same_article(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
     return titles[0] == titles[1] and len(titles[0]) >= 20 and (len(years) < 2 or abs(years[0] - years[1]) <= 1)
 
 
+def _share_access(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Trechos do mesmo artigo mostram o mesmo acesso: o acervo pode não saber o que a busca ao vivo descobriu."""
+    order = {"free": 0, "paid": 1}
+    for chunk in chunks:
+        same = [c for c in chunks if c is chunk or _article_ids(c) & _article_ids(chunk)]
+        best = min(same, key=lambda c: (order.get(c.get("access"), 2), not c.get("free_url")))
+        if best.get("access"):
+            chunk.update(access=best["access"], free_url=best.get("free_url", ""))
+    return chunks
+
+
 def _merge_duplicates(articles: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Junta as cópias do mesmo artigo. Vale a primeira, completada com o que só as outras informam."""
     merged: List[Dict[str, Any]] = []
@@ -324,6 +336,14 @@ def reconstruct_inverted_index_abstract(inverted_index: Optional[Dict[str, List[
             word_pos.append((pos, word))
     word_pos.sort(key=lambda x: x[0])
     return " ".join([w for _, w in word_pos])
+
+
+def _open_access(work: Dict[str, Any]) -> Dict[str, Any]:
+    """Se a OpenAlex conhece uma versão gratuita do artigo e onde ela está."""
+    info = work.get("open_access") or {}
+    if not isinstance(info.get("is_oa"), bool):
+        return {}
+    return {"is_oa": info["is_oa"], "oa_url": info.get("oa_url") or ""}
 
 
 class AcademicSearchService:
@@ -463,42 +483,34 @@ Responda um JSON com os campos:
                       problems: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
         en_query = query.strip()
 
-        # Constrói passes de busca em cascata (do mais específico para o mais abrangente)
-        search_passes = []
-
+        type_filter = ""
         if intent == "procedural":
-            # Para perguntas de técnica/passo a passo, prioriza revisões clínicas, diretrizes e artigos com texto completo ordenados por RELEVÂNCIA
-            search_passes.append(
-                f"({en_query}) AND (dentistry[MeSH Terms] OR dental[All Fields] OR oral surgery[All Fields]) AND free full text[sb]"
-            )
-            search_passes.append(
-                f"({en_query}) AND free full text[sb]"
-            )
-            search_passes.append(
-                f"({en_query}) AND hasabstract[text]"
-            )
+            dental = "(dentistry[MeSH Terms] OR dental[All Fields] OR oral surgery[All Fields])"
         else:
-            type_filter = ""
-            if study_type == "systematic_reviews":
-                type_filter = " AND (systematic review[pt] OR meta-analysis[pt])"
-            elif study_type == "guidelines":
-                type_filter = " AND (practice guideline[pt] OR guideline[pt])"
-            elif study_type == "rct":
-                type_filter = " AND randomized controlled trial[pt]"
-            elif study_type == "all_evidence":
-                type_filter = " AND (systematic review[pt] OR meta-analysis[pt] OR practice guideline[pt] OR randomized controlled trial[pt] OR review[pt])"
+            dental = "(dentistry[MeSH Terms] OR dental[All Fields] OR oral[All Fields])"
+            type_filter = {
+                "systematic_reviews": " AND (systematic review[pt] OR meta-analysis[pt])",
+                "guidelines": " AND (practice guideline[pt] OR guideline[pt])",
+                "rct": " AND randomized controlled trial[pt]",
+                "all_evidence": " AND (systematic review[pt] OR meta-analysis[pt] OR practice guideline[pt] "
+                                "OR randomized controlled trial[pt] OR review[pt])",
+            }.get(study_type, "")
 
-            search_passes.append(
-                f"({en_query}) AND (dentistry[MeSH Terms] OR dental[All Fields] OR oral[All Fields]) AND free full text[sb]{type_filter}"
-            )
-            search_passes.append(
-                f"({en_query}) AND free full text[sb]"
-            )
-            search_passes.append(
-                f"({en_query}) AND hasabstract[text]"
-            )
+        # Do mais específico para o mais abrangente. A primeira lista aceita artigos pagos (basta ter resumo); a
+        # segunda garante os gratuitos, que muitas vezes têm o texto completo para a IA ler
+        id_list = self._pubmed_ids([
+            f"({en_query}) AND {dental} AND hasabstract[text]{type_filter}",
+            f"({en_query}) AND hasabstract[text]",
+        ], max_results, problems)
+        id_list += [i for i in self._pubmed_ids([
+            f"({en_query}) AND {dental} AND free full text[sb]{type_filter}",
+            f"({en_query}) AND free full text[sb]",
+        ], max_results, problems) if i not in id_list]
+        return self._pubmed_articles(id_list, problems)
 
-        id_list = []
+    def _pubmed_ids(self, search_passes: List[str], max_results: int, problems: Optional[Set[str]] = None) -> List[str]:
+        """PMIDs da primeira busca; as seguintes só completam a lista."""
+        id_list: List[str] = []
         for pass_term in search_passes:
             params = {
                 "db": "pubmed",
@@ -513,16 +525,17 @@ Responda um JSON com os campos:
             try:
                 with _urlopen(req, timeout=10) as response:
                     data = json.loads(response.read().decode())
-                    found_ids = data.get("esearchresult", {}).get("idlist", [])
-                    for pid in found_ids:
+                    for pid in data.get("esearchresult", {}).get("idlist", []):
                         if pid not in id_list:
                             id_list.append(pid)
                     if len(id_list) >= max_results:
-                        id_list = id_list[:max_results]
-                        break
+                        return id_list[:max_results]
             except Exception as e:
                 _report(problems, "PubMed", e)
+        return id_list
 
+    def _pubmed_articles(self, id_list: List[str], problems: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
+        """Dados e resumos dos artigos, em duas chamadas para a lista toda."""
         if not id_list:
             return []
 
@@ -676,17 +689,17 @@ Responda um JSON com os campos:
         passes = [
             {
                 "search": f"odontologia {pt_clean_query}",
-                "filter": "is_oa:true,type:article,authorships.institutions.country_code:BR"
+                "filter": "type:article,authorships.institutions.country_code:BR"
             },
             {
                 "search": pt_clean_query,
-                "filter": "is_oa:true,type:article,language:pt"
+                "filter": "type:article,language:pt"
             }
         ]
         if en_query:
             passes.append({
                 "search": f"dental {en_query}",
-                "filter": "is_oa:true,type:article,authorships.institutions.country_code:BR"
+                "filter": "type:article,authorships.institutions.country_code:BR"
             })
 
         articles = []
@@ -743,6 +756,7 @@ Responda um JSON com os campos:
                             "abstract": abstract,
                             "has_full_text": False,  # o app não baixa o texto completo desta base
                             "is_retracted": bool(work.get("is_retracted")),
+                            **_open_access(work),
                         })
                         if len(articles) >= max_results:
                             break
@@ -824,7 +838,8 @@ Responda um JSON com os campos:
     def find_retracted(self, articles: List[Dict[str, Any]], problems: Optional[Set[str]] = None) -> Set[str]:
         """
         PMIDs e DOIs dos artigos da lista que foram retratados, segundo o PubMed e a OpenAlex.
-        Se uma base falhar, vale o que a outra informou.
+        Se uma base falhar, vale o que a outra informou. A mesma consulta à OpenAlex (1 crédito) diz se há versão
+        gratuita: essa informação é guardada nos próprios artigos (`is_oa` e `oa_url`).
         """
         pmids = sorted({str(a["pmid"]) for a in articles if str(a.get("pmid") or "").isdigit()})
         # Vírgula e | separam filtros na OpenAlex; um DOI com eles quebraria a consulta inteira
@@ -840,10 +855,21 @@ Responda um JSON com os campos:
             params = {"db": "pubmed", "term": term, "retmode": "json", "retmax": str(len(batch))}
             return get_json(f"{self.pubmed_base}/esearch.fcgi?{urllib.parse.urlencode(params)}")["esearchresult"]["idlist"]
 
+        access: Dict[str, Dict[str, Any]] = {}
+
         def check_openalex(batch: List[str]) -> List[str]:
-            params = {"filter": f"is_retracted:true,doi:{'|'.join(batch)}", "select": "doi", "per-page": str(len(batch))}
-            works = get_json(f"{self.openalex_base}?{urllib.parse.urlencode(params)}")["results"]
-            return [normalize_doi(w.get("doi")) for w in works]
+            # O dobro de vagas: dois registros podem ter o mesmo DOI, e um retratado não pode ficar na página seguinte
+            params = {"filter": f"doi:{'|'.join(batch)}", "select": "doi,is_retracted,open_access",
+                      "per-page": str(len(batch) * 2)}
+            data = get_json(f"{self.openalex_base}?{urllib.parse.urlencode(params)}")
+            works = data["results"]
+            if (data.get("meta") or {}).get("count", 0) > len(works):
+                _report(problems, RETRACTION_CHECK, "a OpenAlex não devolveu todos os artigos")
+            for work in works:
+                info, doi = _open_access(work), normalize_doi(work.get("doi"))
+                if info and not access.get(doi, {}).get("is_oa"):
+                    access[doi] = info
+            return [normalize_doi(w.get("doi")) for w in works if w.get("is_retracted")]
 
         jobs = [(check_pubmed, pmids[i:i + 50]) for i in range(0, len(pmids), 50)]
         jobs += [(check_openalex, dois[i:i + 50]) for i in range(0, len(dois), 50)]
@@ -854,6 +880,9 @@ Responda um JSON com os campos:
                     found.update(future.result())
                 except Exception as e:
                     _report(problems, RETRACTION_CHECK, e)
+
+        for art in articles:
+            art.update(access.get(normalize_doi(art.get("doi")), {}))
 
         # O mesmo artigo pode ter só PMID em uma base e só DOI em outra: guarda os dois
         for art in articles:
@@ -1016,7 +1045,7 @@ Responda um JSON com os campos:
                 continue
             title_cov = self._term_coverage(art.get("title", ""), terms)
             abs_cov = self._term_coverage(art.get("abstract", ""), terms)
-            score = title_cov * 2.0 + abs_cov + (0.2 if art.get("has_full_text") else 0.0)
+            score = title_cov * 2.0 + abs_cov + (FULL_TEXT_BONUS if art.get("has_full_text") else 0.0)
             score += ranking_bonus(art.get("evidence_rank", 0))
             # Prioriza literatura odontológica e rebaixa artigos de outras áreas (dermatologia, anestesia geral...)
             blob = normalize_str(f"{art.get('title', '')} {art.get('abstract', '')} {art.get('journal', '')}")
@@ -1136,7 +1165,7 @@ Responda um JSON com os campos:
             # que eles deixavam eram ocupadas por trechos mais fracos, às vezes de outro assunto
             pool.sort(key=lambda c: -c.get("_score", 0))
             selected += [c for c in pool if c.get("_score", 0) >= 0.6][:chunks_per_topic] or pool[:chunks_per_topic][:3]
-        selected = self._unique_chunks(selected)
+        selected = self._unique_chunks(_share_access(selected))
         articles = list(unique.values())
         if len(plans) > 1:
             en_keywords = " · ".join(p["en_broad"] for p in plans)
@@ -1195,6 +1224,7 @@ Responda um JSON com os campos:
                     "year": art["year"],
                     "doi": art["doi"],
                     "pmid": art.get("pmid", ""),
+                    **access_info(art),
                     "url": art["url"],
                     "repo_badge": art["repo_badge"],
                     "evidence_level": art.get("evidence_level", ""),

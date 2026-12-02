@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 import streamlit as st
 
+from evidence import is_abstract, normalize_doi
 from exam import has_conflict
 from citation_check import check_quotes, summarize as summarize_checks
 
@@ -164,6 +165,9 @@ CSS = """
 .om-source-title a { color: var(--om-ink); text-decoration: underline; text-decoration-color: var(--om-line); }
 .om-source-title a:hover { text-decoration-color: var(--om-teal); }
 .om-source-cite { font-size: 0.82rem; color: var(--om-muted); }
+.om-source-access { font-size: 0.82rem; color: var(--om-ink); margin-top: 0.4rem; line-height: 1.5; }
+.om-source-links { display: flex; gap: 0.4rem 1rem; flex-wrap: wrap; margin-top: 0.3rem; font-size: 0.85rem; }
+.om-source-links a { color: var(--om-teal); text-decoration: underline; }
 .om-source details { margin-top: 0.4rem; }
 .om-source summary { font-size: 0.8rem; color: var(--om-teal); cursor: pointer; }
 .om-source blockquote {
@@ -611,16 +615,63 @@ def render_meta(items: List[str]) -> None:
         st.markdown(f'<div class="om-meta">{chips}</div>', unsafe_allow_html=True)
 
 
-def _source_card(idx: int, src: Dict[str, Any]) -> str:
+ACCESS_LABELS = {
+    "free": "🟢 Texto completo grátis",
+    "paid": "🔒 O texto completo pode exigir assinatura",
+    "unknown": "⚪ Acesso ao texto completo não confirmado",
+}
+EXCERPT_WORDS = 40
+
+
+def _safe_url(url: Any) -> str:
+    """Os endereços vêm de bases externas: só http(s) pode virar link."""
+    url = str(url or "").strip()
+    return url if re.match(r"https?://[^\s]+$", url, re.IGNORECASE) else ""
+
+
+def _read_parts(src: Dict[str, Any], sources: List[Dict[str, Any]]) -> str:
+    """O que a IA recebeu do artigo, contando todos os trechos dele entre as fontes."""
+    def ids(s: Dict[str, Any]) -> set:
+        return {i for i in (str(s.get("pmid") or ""), normalize_doi(s.get("doi"))) if i} or {s.get("title")}
+
+    same = [s for s in sources if s.get("doc_type") == "article" and ids(s) & ids(src)] or [src]
+    if all(is_abstract(s) for s in same):
+        return "A IA leu só o resumo"
+    if any(is_abstract(s) for s in same):
+        return "A IA leu o resumo e trechos do texto completo"
+    return "A IA leu trechos do texto completo"
+
+
+def _article_access_html(src: Dict[str, Any], sources: List[Dict[str, Any]]) -> str:
+    access = src.get("access") if src.get("access") in ACCESS_LABELS else "unknown"
+    read = _read_parts(src, sources)
+    text = f"{ACCESS_LABELS[access]} · 🤖 {read}."
+    if read == "A IA leu só o resumo" and access != "free":
+        text += (" O resumo parece relevante para sua pergunta. Para ver doses, exceções e limites do estudo, "
+                 "leia o artigo completo.")
+    original = _safe_url(f"https://doi.org/{normalize_doi(src['doi'])}" if src.get("doi") else src.get("url"))
+    links = [(original, "Ver artigo original ↗"), (_safe_url(src.get("free_url")), "Abrir versão grátis ↗")]
+    links_html = "".join(f'<a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">{label}</a>'
+                         for url, label in links if url)
+    return f'<div class="om-source-access">{text}</div><div class="om-source-links">{links_html}</div>'
+
+
+def _source_card(idx: int, src: Dict[str, Any], sources: Optional[List[Dict[str, Any]]] = None) -> str:
     esc = lambda v: html.escape(str(v or ""))
-    excerpt = esc(src.get("text", ""))
+    excerpt, summary, access_html = esc(src.get("text", "")), "Ver trecho enviado à IA", ""
     if src.get("doc_type") == "article":
+        access_html = _article_access_html(src, sources or [src])
+        words = str(src.get("text", "")).split()
+        if is_abstract(src) and src.get("access") != "free" and len(words) > EXCERPT_WORDS:
+            # O resumo pode ter direitos autorais: a tela mostra só o começo. A IA e a conferência usam o resumo inteiro
+            excerpt = esc(" ".join(words[:EXCERPT_WORDS])) + "…"
+            summary = "Ver começo do resumo (a IA leu o resumo inteiro)"
         kind = esc(src.get("repo_badge", "Artigo científico"))
         if src.get("evidence_level"):
             rank = int(src.get("evidence_rank") or 0)
             kind += f' <span class="om-evid om-evid-{rank}">{esc(src["evidence_level"])}</span>'
         title = esc(src.get("title") or "Artigo sem título")
-        url = src.get("url") or (f"https://doi.org/{src['doi']}" if src.get("doi") else "")
+        url = _safe_url(src.get("url") or (f"https://doi.org/{src['doi']}" if src.get("doi") else ""))
         title_html = f'<a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">{title}</a>' if url else title
         cite_parts = [f"{esc(src.get('authors'))} ({esc(src.get('year'))})", f"<i>{esc(src.get('journal'))}</i>"]
         if src.get("page"):
@@ -640,7 +691,7 @@ def _source_card(idx: int, src: Dict[str, Any]) -> str:
         f'<div class="om-source"><div class="om-source-head"><span class="om-source-id">F{idx}</span>'
         f'<span class="om-source-kind">{kind}</span></div>'
         f'<div class="om-source-title">{title_html}</div><div class="om-source-cite">{cite}</div>'
-        f'<details><summary>Ver trecho enviado à IA</summary><blockquote>{excerpt}</blockquote></details></div>'
+        f'{access_html}<details><summary>{summary}</summary><blockquote>{excerpt}</blockquote></details></div>'
     )
 
 
@@ -648,7 +699,7 @@ def render_sources(sources: List[Dict[str, Any]], label: Optional[str] = None) -
     if not sources:
         return
     with st.expander(label or f"📚 Fontes consultadas ({len(sources)})"):
-        st.markdown("".join(_source_card(i, s) for i, s in enumerate(sources, 1)), unsafe_allow_html=True)
+        st.markdown("".join(_source_card(i, s, sources) for i, s in enumerate(sources, 1)), unsafe_allow_html=True)
 
 
 def render_disclaimer() -> None:

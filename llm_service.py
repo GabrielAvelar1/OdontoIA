@@ -2,6 +2,7 @@ import os
 import time
 from typing import List, Dict, Any, Optional, Iterator
 from dotenv import load_dotenv
+from evidence import is_abstract
 from exam import EXAM_FORMAT, is_exam_question
 
 load_dotenv()
@@ -203,6 +204,8 @@ def build_context_text(context_chunks: List[Dict[str, Any]]) -> str:
                 f"Citação: {format_source_label(chunk)}\n"
                 f"Nível de evidência (tipo de estudo): {chunk.get('evidence_level') or 'não informado'}\n"
                 f"Link: {chunk.get('url', '')}\n"
+                + ("Parte do artigo: resumo. Não suponha doses, exceções ou limites que não estejam neste texto.\n"
+                   if is_abstract(chunk) else "") +
                 f"Conteúdo:\n{chunk['text']}"
             )
         else:
