@@ -53,9 +53,10 @@ def search(
     rag: Any,
     academic: Any,
     quota: Any = None,
+    on_step: Any = None,
 ) -> Dict[str, Any]:
     """Busca as fontes da pergunta. mode = 'live' (bases ao vivo + acervo) ou 'acervo' (só acervo local).
-    `quota` (usage_tracker.Quota) controla o uso da chave padrão no planejador."""
+    `quota` (usage_tracker.Quota) controla o uso da chave padrão no planejador. `on_step` avisa cada etapa."""
     # A versão muda com o acervo: artigo novo aparece, e retratado sai, sem esperar o cache vencer
     version = getattr(rag, "corpus_version", 0)
     key = (question.strip().lower(), mode, source_filter, _history_key(history), version)
@@ -67,7 +68,7 @@ def search(
     if mode == "live":
         data = academic.live_multi_search_and_prepare_context(
             question=question, source_filter=source_filter, api_key=api_key,
-            max_articles=5, local_rag=rag, history=history, quota=quota,
+            max_articles=5, local_rag=rag, history=history, quota=quota, on_step=on_step,
         )
         chunks = data.get("chunks", [])
         result = {
@@ -75,10 +76,14 @@ def search(
             "keywords": data.get("keywords"),
             "intent": data.get("intent"),
             "articles_found": len(data.get("articles", [])),
+            "articles_analyzed": data.get("analyzed", 0),
             "problems": data.get("problems", []),
         }
     else:
+        step = on_step or (lambda name: None)
+        step("plan")
         plan = academic.build_search_plan(question, api_key=api_key, history=history, quota=quota)
+        step("read")
         chunks = academic.search_library_by_topic(rag, plan)
         result = {
             "chunks": chunks,

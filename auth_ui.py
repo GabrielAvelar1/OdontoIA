@@ -122,11 +122,8 @@ def require_login() -> Dict[str, Any]:
         return user
 
     ui.render_brand()
-    st.markdown(
-        '<div class="om-hero"><h2>Entre para consultar o OdontoMind.</h2>'
-        "<p>Sua conta guarda o histórico das suas consultas. O acesso é gratuito.</p></div>",
-        unsafe_allow_html=True,
-    )
+    ui.render_hero("Entre para consultar o OdontoMind.",
+                   "Respostas de odontologia com os artigos que as comprovam. O acesso é gratuito, e sua conta guarda suas conversas.")
     tab_in, tab_up, tab_reset = st.tabs(["Entrar", "Criar conta", "Esqueci a senha"])
 
     with tab_in:

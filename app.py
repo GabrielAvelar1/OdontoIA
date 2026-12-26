@@ -9,7 +9,7 @@ from usage_tracker import Quota, QuotaExceeded, get_today_usage
 import time
 import ui
 import pipeline
-from evidence import access_info, in_retracted
+from evidence import article_details, in_retracted
 from reference_library import ensure_reference_library
 import supabase_store
 import auth_ui
@@ -48,7 +48,8 @@ def get_rag_engine():
 
 @st.cache_resource
 def get_academic_service():
-    return AcademicSearchService()
+    # O mesmo modelo que compara sentidos no acervo ordena os artigos
+    return AcademicSearchService(rag.embedding_fn)
 
 rag = get_rag_engine()
 academic = get_academic_service()
@@ -86,27 +87,25 @@ with st.bottom:
 # ==============================================================================
 with st.sidebar:
     if current_user:
-        st.markdown(f"**{current_user['nome']}**  \n<span style='font-size:0.8rem;opacity:0.7'>{current_user['email']}</span>",
-                    unsafe_allow_html=True)
-        col_new, col_out = st.columns(2)
-        if col_new.button("＋ Nova", use_container_width=True, disabled=busy, help="Começar uma nova conversa"):
+        st.markdown(f"**{current_user['nome']}**")
+        st.caption(current_user["email"])
+        if st.button("Nova conversa", icon=":material/add:", key="new_side", use_container_width=True, disabled=busy):
             st.session_state.messages, st.session_state.conversation_id = [], None
-            st.rerun()
-        if col_out.button("Sair", use_container_width=True, disabled=busy):
-            auth_ui.logout()
             st.rerun()
 
         conversations = supabase_store.list_conversations(current_user["id"])
         if conversations:
-            st.markdown("##### 🕘 Suas conversas")
-            for conv in conversations:
-                active = conv["id"] == st.session_state.conversation_id
-                if st.button(("▸ " if active else "") + conv["titulo"][:48], key=f"conv_{conv['id']}",
-                             use_container_width=True, type="secondary", disabled=busy):
-                    st.session_state.conversation_id = conv["id"]
-                    st.session_state.messages = supabase_store.load_messages(current_user["id"], conv["id"])
-                    st.rerun()
-            if st.session_state.conversation_id and st.button("🗑️ Apagar conversa aberta", use_container_width=True, disabled=busy):
+            st.caption("Suas conversas")
+            with st.container(gap=None):
+                for conv in conversations:
+                    active = conv["id"] == st.session_state.conversation_id
+                    if st.button(conv["titulo"], key="conv_open" if active else f"conv_{conv['id']}",
+                                 use_container_width=True, type="tertiary", disabled=busy):
+                        st.session_state.conversation_id = conv["id"]
+                        st.session_state.messages = supabase_store.load_messages(current_user["id"], conv["id"])
+                        st.rerun()
+            if st.session_state.conversation_id and st.button("Apagar conversa aberta", icon=":material/delete:",
+                                                              use_container_width=True, disabled=busy):
                 supabase_store.delete_conversation(current_user["id"], st.session_state.conversation_id)
                 st.session_state.messages, st.session_state.conversation_id = [], None
                 st.rerun()
@@ -115,30 +114,21 @@ with st.sidebar:
     # Monitor de Consumo de Cota Diária
     usage = get_today_usage(current_user)
     used, limit = usage["used"], usage["limit"]
+    own = usage["scope"] == "usuario"
 
-    st.subheader("📈 Seu uso gratuito hoje" if usage["scope"] == "usuario" else "📈 Uso da chave padrão hoje")
-    st.progress(min(1.0, used / limit) if limit else 1.0)
-    if usage["scope"] == "usuario":
-        st.caption(f"**{used}** de **{limit}** usos. Com a sua chave do Gemini, você não gasta esses usos.")
-    else:
-        st.caption(f"**{used}** de **{limit}** usos no total do site. Ao chegar no limite, só o administrador "
-                   "continua com a chave padrão.")
-    st.caption("O limite volta entre 4h e 5h da manhã (Brasília).")
-
+    st.progress(min(1.0, used / limit) if limit else 1.0,
+                text=f"{'Seu uso gratuito hoje' if own else 'Uso da chave padrão hoje'}: {used} de {limit}")
+    st.caption(("Com a sua chave do Gemini, você não gasta esses usos. " if own else
+                "Ao chegar no limite, só o administrador continua com a chave padrão. ")
+               + "O limite volta entre 4h e 5h da manhã (Brasília).")
     st.divider()
 
     # Resumo do Acervo
     stats = rag.get_stats()
-    st.subheader("📊 Seu Acervo Permanente")
-    st.metric(label="Trechos Clínicos Mapeados", value=stats["total_chunks"])
-    col_s1, col_s2 = st.columns(2)
-    with col_s1:
-        st.metric(label="PDFs / Livros", value=stats["total_files"])
-    with col_s2:
-        st.metric(label="Artigos Salvos", value=stats["total_articles"])
+    ui.render_library_stats(stats)
 
     if is_admin and stats["total_chunks"] > 0:
-        if st.button("🔄 Restaurar acervo padrão", use_container_width=True, disabled=busy,
+        if st.button("Restaurar acervo padrão", icon=":material/restart_alt:", use_container_width=True, disabled=busy,
                      help="Remove artigos salvos e livros enviados; mantém manuais, Compêndio e Biblioteca de Referência."):
             rag.clear_database()
             ensure_reference_library(rag, academic)
@@ -146,14 +136,17 @@ with st.sidebar:
             st.success("Acervo restaurado.")
             st.rerun()
 
-    st.divider()
-    with st.expander("🎓 Ficha Técnica para o TCC"):
+    with st.expander("Ficha técnica para o TCC", icon=":material/school:"):
         st.markdown("""
         **Nome do Sistema:** OdontoMind  
         **Classificação:** Agente Híbrido de Suporte à Decisão Clínica (*Hybrid Agentic RAG — Metodologia ECC*)  
         **Bases Científicas Ao Vivo:** PubMed Central (EUA), SciELO Brasil (OpenAlex), Europe PMC  
         **Compêndio Padrão-Ouro Integrado:** Malamed (Anestesia), Hupp/Peterson (Cirurgia/Exodontia), Andrade & AHA/CFO (Farmacologia), Cohen/Lopes & Siqueira (Endodontia), Lindhe (Periodontia), Baratieri (Dentística), Neville (Patologia Oral).
         """)
+
+    if current_user and st.button("Sair", icon=":material/logout:", use_container_width=True, disabled=busy):
+        auth_ui.logout()
+        st.rerun()
 
 # ==============================================================================
 # CABEÇALHO
@@ -163,7 +156,7 @@ with col_head1:
     ui.render_brand()
 with col_head2:
     if st.session_state.messages:
-        if st.button("＋ Nova conversa", use_container_width=True, disabled=busy):
+        if st.button("Nova conversa", icon=":material/add:", key="new_top", use_container_width=True, disabled=busy):
             st.session_state.messages, st.session_state.conversation_id = [], None
             st.rerun()
 
@@ -267,9 +260,9 @@ with st.bottom:
 active_key = user_key if provider == "gemini" else None
 
 nav_chat, nav_coletor, nav_livros = st.tabs([
-    "💬 Consultar",
-    "🔬 Biblioteca de artigos",
-    "📂 Livros em PDF"
+    "Consultar",
+    "Biblioteca de artigos",
+    "Livros em PDF"
 ])
 
 def history_for_llm():
@@ -290,8 +283,10 @@ def meta_items(msg):
         items.append(msg["intent"])
     if msg.get("model_used"):
         items.append(f"IA: {msg['model_used']}")
-    if msg.get("articles_found"):
-        items.append(f"{msg['articles_found']} artigos analisados")
+    if msg.get("articles_analyzed"):
+        items.append(f"{msg['articles_analyzed']} artigos comparados, {msg['articles_found']} escolhidos")
+    elif msg.get("articles_found"):
+        items.append(f"{msg['articles_found']} artigos escolhidos")
     if msg.get("timing"):
         items.append(msg["timing"])
     if msg.get("keywords"):
@@ -302,13 +297,15 @@ def meta_items(msg):
 # ==============================================================================
 # ABA 1: CONSULTAR
 # ==============================================================================
+AVATARS = {"user": ":material/person:", "assistant": ":material/dentistry:"}
+
 with nav_chat:
-    if not st.session_state.messages:
+    if not st.session_state.messages and not busy:
         ui.render_hero()
 
     # HISTÓRICO
     for i, msg in enumerate(st.session_state.messages):
-        with st.chat_message(msg["role"], avatar="🧑" if msg["role"] == "user" else "🦷"):
+        with st.chat_message(msg["role"], avatar=AVATARS[msg["role"]]):
             if msg["role"] == "user":
                 with st.container(key=f"umsg_{i}"):
                     st.markdown(msg["content"])
@@ -319,8 +316,8 @@ with nav_chat:
                 if msg.get("search_problems"):
                     st.caption(problems_text(msg["search_problems"]))
                 ui.render_answer(msg["content"], key=f"h{i}", sources=msg.get("sources", []))
+                ui.render_sources(msg.get("sources", []), key=f"h{i}", answer=msg["content"])
                 ui.render_meta(meta_items(msg))
-                ui.render_sources(msg.get("sources", []))
 
     user_query = chat_query
 
@@ -338,27 +335,28 @@ with nav_chat:
 
     if user_query:
         st.session_state.messages.append({"role": "user", "content": user_query})
-        with st.chat_message("user", avatar="🧑"):
+        with st.chat_message("user", avatar=AVATARS["user"]):
             with st.container(key=f"umsg_{len(st.session_state.messages) - 1}"):
                 st.markdown(user_query)
 
-        with st.chat_message("assistant", avatar="🦷"):
+        with st.chat_message("assistant", avatar=AVATARS["assistant"]):
             history = history_for_llm()
             mode_label = MODE_LABELS[mode_option]
             quota = Quota(current_user, required=provider == "gemini" and not user_key)
-            status_label = "Pesquisando na literatura..." if mode_option == "live" else "Pesquisando no seu acervo..."
+            waiting = st.empty()
+
+            def show_step(name):
+                waiting.markdown(ui.wait_html(mode_option, name), unsafe_allow_html=True)
 
             try:
-                with st.status(status_label, expanded=False) as status:
-                    if mode_option == "live":
-                        status.write("Planejando os descritores e consultando PubMed, SciELO, Europe PMC e a Biblioteca de Referência...")
-                    search = pipeline.search(user_query, mode_option, repo_choice, history, active_key, rag, academic, quota)
-                    sources_found = search["chunks"]
-                    label = f"{len(sources_found)} trechos selecionados"
-                    if search["articles_found"]:
-                        label = f"{search['articles_found']} artigos analisados · " + label
-                    label += " · ⚡ busca em cache" if search["cached"] else f" · {search['seconds']:.0f} s"
-                    status.update(label=label, state="complete")
+                show_step("plan")
+                search = pipeline.search(user_query, mode_option, repo_choice, history, active_key, rag, academic, quota,
+                                         on_step=show_step)
+                sources_found = search["chunks"]
+                found = f"{search['articles_found']} artigos escolhidos" if search["articles_found"] else "Trechos do acervo escolhidos"
+                if search.get("articles_analyzed"):
+                    found += f" entre {search['articles_analyzed']} encontrados"
+                waiting.markdown(f'<p class="om-found">{found}. Escrevendo a resposta…</p>', unsafe_allow_html=True)
 
                 meta = {}
                 t_answer = time.time()
@@ -367,7 +365,8 @@ with nav_chat:
                     answer, meta["model_used"] = cached
                     meta["cached"] = True
                 else:
-                    answer = st.write_stream(stream_answer(
+                    writing, answer, drawn = st.empty(), "", 0.0
+                    for piece in stream_answer(
                         query=user_query,
                         context_chunks=sources_found,
                         history=history,
@@ -376,8 +375,12 @@ with nav_chat:
                         meta=meta,
                         provider=provider,
                         quota=quota,
-                    ))
-                    answer = answer if isinstance(answer, str) else "".join(map(str, answer))
+                    ):
+                        answer += str(piece)
+                        # Redesenhar a cada pedacinho deixaria a página lenta
+                        if time.monotonic() - drawn > 0.15:
+                            writing.markdown(ui.preview(answer), unsafe_allow_html=True)
+                            drawn = time.monotonic()
                     # A resposta do modelo reserva não vai para o cache: o modelo escolhido pode voltar logo
                     if not meta.get("error") and not meta.get("weaker_model"):
                         pipeline.store_answer(user_query, provider, model_choice, history, sources_found, answer, meta.get("model_used"))
@@ -390,11 +393,12 @@ with nav_chat:
                     "intent": search.get("intent"),
                     "mode": mode_label,
                     "articles_found": search.get("articles_found"),
+                    "articles_analyzed": search.get("articles_analyzed"),
                     "model_used": meta.get("model_used"),
                     "weaker_model": meta.get("weaker_model", False),
                     "search_problems": search.get("problems", []),
-                    "timing": "⚡ resposta em cache" if meta.get("cached") else
-                              f"⏱ busca {search['seconds']:.0f} s · resposta {time.time() - t_answer:.0f} s",
+                    "timing": "resposta em cache" if meta.get("cached") else
+                              f"busca {search['seconds']:.0f} s · resposta {time.time() - t_answer:.0f} s",
                 }
             except QuotaExceeded as e:
                 new_msg = {"role": "assistant", "content": f"⚠️ {e}"}
@@ -417,110 +421,100 @@ with nav_chat:
 # ==============================================================================
 with nav_coletor:
     st.markdown("### Biblioteca de artigos")
-    st.caption("Pesquise um tema, escolha os artigos e salve no seu acervo para consultar no modo *Só meu acervo*.")
+    st.caption("Pesquise um tema em português e veja primeiro os artigos mais ligados a ele.")
 
-    col_cq, col_crep, col_cnum = st.columns([4, 3, 2])
-    with col_cq:
-        coletor_query = st.text_input(
-            "Pesquisar Tema para Salvar:",
-            placeholder="Ex: exodontia dentes posteriores, peri-implantite tratamento, clareamento caseiro vs consultorio"
-        )
-    with col_crep:
-        coletor_repo = st.selectbox(
-            "Base de Busca:",
-            options=[
-                ("🌐 Todas as Bases", "all"),
-                ("🇧🇷 SciELO Brasil (USP, UNICAMP)", "scielo"),
-                ("🇺🇸 PubMed Central (EUA)", "pubmed"),
-                ("🇪🇺 Europe PMC (Europa)", "europe_pmc")
-            ],
-            format_func=lambda x: x[0]
-        )[1]
-    with col_cnum:
-        coletor_max = st.selectbox("Artigos por Base:", options=[2, 3, 5], index=1)
+    with st.form("coletor", border=False):
+        col_cq, col_crep, col_go = st.columns([5, 3, 2], vertical_alignment="bottom")
+        coletor_query = col_cq.text_input("Tema", placeholder="Ex.: clareamento caseiro ou de consultório")
+        coletor_repo = col_crep.selectbox("Base", options=list(REPO_LABELS), format_func=REPO_LABELS.get)
+        coletor_go = col_go.form_submit_button("Pesquisar", icon=":material/search:", type="primary", use_container_width=True)
 
-    if st.button("🔍 Pesquisar Artigos para Salvar", type="primary"):
+    if coletor_go:
         if not coletor_query.strip():
-            st.warning("Por favor, digite um tema para pesquisar.")
+            st.warning("Digite um tema para pesquisar.")
         else:
-            with st.spinner("Buscando nas bases científicas selecionadas com o Planejador ECC..."):
+            with st.spinner("Buscando e ordenando os artigos..."):
                 problems = set()
-                results = academic.search_all_sources(
+                st.session_state.search_results = academic.search_all_sources(
                     query=coletor_query,
                     source_filter=coletor_repo,
-                    max_per_source=coletor_max,
+                    max_per_source=10,
                     study_type="all_evidence",
                     api_key=active_key,
                     quota=Quota(current_user),
                     problems=problems,
                 )
-                st.session_state.search_results = results
-                if problems:
-                    st.caption(problems_text(sorted(problems)))
-                if not results:
-                    st.warning("Nenhum artigo encontrado. Tente termos sinônimos ou selecione 'Todas as Bases'.")
+            if problems:
+                st.caption(problems_text(sorted(problems)))
+            if not st.session_state.search_results:
+                st.warning("Nenhum artigo encontrado. Tente um sinônimo ou escolha “Todas as bases”.")
 
-    # Exibição dos artigos encontrados para salvar
+    # Exibição dos artigos encontrados
     if st.session_state.search_results:
-        st.write(f"#### 📄 Artigos Encontrados ({len(st.session_state.search_results)})")
+        SORTS = {
+            "Mais ligados ao tema": None,
+            "Mais recentes": lambda a: str(a.get("year") or "")[:4],
+            "Mais citados": lambda a: a.get("cited_by") or 0,
+        }
+        STUDIES = {"Todos os estudos": range(8), "Diretrizes e revisões sistemáticas": (1,), "Ensaios clínicos": (2, 3),
+                   "Estudos observacionais": (4,), "Revisões narrativas": (5,)}
+        col_sort, col_type, col_free = st.columns([3, 4, 3], vertical_alignment="bottom")
+        sort_by = col_sort.selectbox("Ordenar por", list(SORTS), key="lib_sort")
+        study = col_type.selectbox("Tipo de estudo", list(STUDIES), key="lib_study")
+        only_free = col_free.checkbox("Só texto completo grátis", key="lib_free")
 
-        if not is_admin:
-            st.info("🔒 Só o administrador pode salvar artigos no acervo compartilhado. Você pode abrir e ler os artigos pelos links.")
-        if is_admin and st.button("📥 Salvar TODOS os Artigos Encontrados no Acervo Permanente", use_container_width=True):
-            pbar = st.progress(0)
-            status_box = st.empty()
-            total_indexed = 0
-            for i, art in enumerate(st.session_state.search_results):
-                status_box.text(f"Salvando: {art['title'][:60]}...")
-                chunks = academic.fetch_article_content(art)
-                count = rag.add_article(art, chunks)
-                total_indexed += count
-                pbar.progress((i + 1) / len(st.session_state.search_results))
-            status_box.success(f"Concluído! {total_indexed} trechos científicos salvos permanentemente no seu acervo.")
-            st.rerun()
+        results = [{**a, **article_details(a)} for a in st.session_state.search_results]
+        shown = [a for a in results if (a.get("evidence_rank") or 0) in STUDIES[study]
+                 and (not only_free or a["access"] == "free")]
+        if SORTS[sort_by]:
+            shown.sort(key=SORTS[sort_by], reverse=True)
+        st.caption(f"{len(shown)} de {len(results)} artigos")
+        if not shown:
+            st.info("Nenhum artigo com esses filtros. Mude o tipo de estudo ou desmarque o texto grátis.")
 
-        st.divider()
+        def save_article(art):
+            return rag.add_article(art, academic.fetch_article_content(art))
 
-        for i, art in enumerate(st.session_state.search_results):
-            with st.container():
-                st.markdown(f"##### {i+1}. {art.get('repo_badge', '')} [{art['title']}]({art['url']})")
-                st.markdown(f"**Autores:** {art['authors']} | **Revista:** *{art['journal']}* ({art['year']})")
-                badge_doi = f"**DOI:** [{art['doi']}](https://doi.org/{art['doi']})" if art.get("doi") else ""
-                st.markdown(f"**Origem:** `{art['source_repo']}` | {badge_doi}")
-                st.caption(ui.ACCESS_LABELS[access_info(art)["access"]])
+        for art in shown:
+            st.markdown(ui.article_result(art), unsafe_allow_html=True)
+            if is_admin and st.button("Salvar no acervo", icon=":material/bookmark_add:", key=f"btn_save_coletor_{art['id']}"):
+                with st.spinner("Salvando..."):
+                    count = save_article(art)
+                st.toast(f"Artigo salvo: {count} trechos.")
+        ui.render_references([{**a, "doc_type": "article"} for a in shown], key="lib", label="Referências destes artigos")
 
-                if is_admin and st.button(f"📥 Salvar este Artigo no Acervo Permanente", key=f"btn_save_coletor_{art['id']}"):
-                    with st.spinner("Extraindo e salvando no banco vetorial..."):
-                        chunks = academic.fetch_article_content(art)
-                        count = rag.add_article(art, chunks)
-                        st.success(f"Artigo salvo com sucesso! ({count} trechos indexados com citação).")
-                        st.rerun()
-                st.divider()
+        if is_admin and shown and st.button(f"Salvar os {len(shown)} artigos no acervo", icon=":material/library_add:",
+                                            use_container_width=True):
+            pbar, total_indexed = st.progress(0.0), 0
+            for i, art in enumerate(shown):
+                pbar.progress(i / len(shown), text=f"Salvando: {art['title'][:60]}...")
+                total_indexed += save_article(art)
+            pbar.empty()
+            st.success(f"{len(shown)} artigos salvos, com {total_indexed} trechos.")
 
     # LISTA DE ARTIGOS JÁ SALVOS NO ACERVO
-    st.markdown("### Artigos salvos no seu acervo")
+    st.markdown("### Artigos salvos no acervo")
     saved_articles = rag.get_indexed_articles()
     if not saved_articles:
-        st.info("Nenhum artigo salvo manualmente no seu acervo ainda. Faça uma busca acima para salvar seus primeiros artigos!")
+        st.info("Nenhum artigo salvo ainda." + (" Pesquise um tema acima e salve os que quiser." if is_admin else ""))
     else:
-        st.caption(f"Total de artigos catalogados: **{len(saved_articles)}**")
+        st.caption(f"{len(saved_articles)} artigos, usados também no modo “{MODE_LABELS['acervo']}”")
         for art in saved_articles:
-            retracted = "⚠️ RETRATADO (fora das buscas) · " if in_retracted(art, rag.retracted) else ""
-            with st.expander(f"{retracted}🔬 {art.get('repo_badge', '📄')} {art.get('title')} ({art.get('year')})"):
-                st.markdown(f"**Autores:** {art.get('authors')}")
-                st.markdown(f"**Revista:** *{art.get('journal')}* | **Trechos Indexados:** `{art.get('chunks_count', '?')}`")
-                st.markdown(f"🔗 [Acessar Artigo Original]({art.get('url')})")
+            if in_retracted(art, rag.retracted):
+                st.warning("Artigo retratado: ficou fora das buscas.")
+            st.markdown(ui.article_result(art, saved=True), unsafe_allow_html=True)
 
 # ==============================================================================
 # ABA 3: LIVROS E COMPÊNDIO EM PDF
 # ==============================================================================
 with nav_livros:
-    st.markdown("### Livros e Compêndio em PDF")
-    st.info("📘 O acervo inclui a **Biblioteca de Referência** (diretrizes e revisões Cochrane), os **manuais do Ministério da Saúde** revisados e o **Compêndio OdontoMind** (síntese didática).")
+    st.markdown("### Livros em PDF")
+    st.caption("O acervo também inclui a Biblioteca de Referência (diretrizes e revisões Cochrane), os manuais do "
+               "Ministério da Saúde e o Compêndio OdontoMind, uma síntese didática.")
 
     uploaded_files_main = None
     if not is_admin:
-        st.caption("🔒 Só o administrador pode adicionar livros ao acervo compartilhado.")
+        st.caption("Só o administrador pode adicionar livros ao acervo.")
     else:
         uploaded_files_main = st.file_uploader(
             "Selecione um ou mais arquivos PDF de livros:",
@@ -530,13 +524,13 @@ with nav_livros:
         )
 
     if uploaded_files_main:
-        if st.button("📥 Processar e Indexar Livros Selecionados", type="primary"):
+        if st.button("Adicionar ao acervo", icon=":material/upload:", type="primary"):
             pbar = st.progress(0)
             status_box = st.empty()
             total_added = 0
             for idx, uploaded_file in enumerate(uploaded_files_main):
                 status_box.text(f"Lendo e mapeando páginas: {uploaded_file.name}...")
-                save_path = os.path.join(DOCUMENTS_PATH, uploaded_file.name)
+                save_path = os.path.join(DOCUMENTS_PATH, os.path.basename(uploaded_file.name))
                 with open(save_path, "wb") as f:
                     f.write(uploaded_file.getbuffer())
 
@@ -547,7 +541,4 @@ with nav_livros:
             status_box.success(f"Concluído! {len(uploaded_files_main)} arquivo(s) indexado(s) com {total_added} páginas/trechos mapeados.")
             st.rerun()
 
-    st.divider()
-    st.subheader(f"📘 Arquivos de Livros Salvos no Acervo ({len(stats['files'])})")
-    for f in stats["files"]:
-        st.write(f"- 📕 **{f}**")
+    ui.render_books(stats["files"])

@@ -118,6 +118,7 @@ def drop_fake_abstracts(item):
 def measure(label, keep_fake):
     academic = AcademicSearchService()
     rag = open_lab(academic)
+    academic.embedding_fn = rag.embedding_fn
     with open(SNAPSHOT, encoding="utf-8") as f:
         items = json.load(f)
     positions = {"ao vivo + acervo": [], "só acervo": [], "só acervo, sem planejador": []}

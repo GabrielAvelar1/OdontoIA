@@ -10,7 +10,7 @@ import chromadb
 from chromadb.utils import embedding_functions
 from create_sample_library import generate_sample_pdf, PDF_FILENAME
 import supabase_store
-from evidence import access_info, in_retracted, normalize_doi
+from evidence import article_details, in_retracted, normalize_doi
 
 # Configurações do Banco Vetorial Local (ChromaDB)
 CHROMA_DATA_PATH = os.path.join(os.path.dirname(__file__), "chroma_db")
@@ -74,7 +74,7 @@ def extract_search_tokens(query: str) -> List[str]:
 
 
 class OdontoRAG:
-    access: Dict[str, Dict[str, str]] = {}  # PMID ou DOI -> acesso ao texto completo
+    access: Dict[str, Dict[str, Any]] = {}  # PMID ou DOI -> acesso ao texto completo e número de citações
     corpus_version = 0  # muda quando o acervo ou a lista de retratados muda (faz parte da chave do cache de buscas)
     _corpus_cache: Optional[Dict[str, Any]] = None
     _corpus_lock = threading.Lock()
@@ -437,7 +437,7 @@ class OdontoRAG:
         found = academic.find_retracted(list(unique.values()))
         # A mesma consulta diz se há versão gratuita. Se ela falhou, vale o que já se sabia
         self.access = {**self.access, **{
-            key: access_info(art) for art in unique.values() if "is_oa" in art
+            key: article_details(art) for art in unique.values() if "is_oa" in art
             for key in (str(art.get("pmid") or ""), normalize_doi(art.get("doi"))) if key}}
         if found - self.retracted:
             self.retracted |= found

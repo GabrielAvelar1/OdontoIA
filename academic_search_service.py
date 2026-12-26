@@ -9,8 +9,11 @@ import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from typing import Iterable, List, Dict, Any, Optional, Set, Tuple
-from evidence import access_info, classify as classify_evidence, in_retracted, is_retracted, normalize_doi, ranking_bonus
+from typing import Callable, Iterable, List, Dict, Any, Optional, Set, Tuple
+
+import numpy as np
+
+from evidence import ARTICLE_FIELDS, article_details, classify as classify_evidence, in_retracted, is_retracted, normalize_doi, ranking_bonus
 from exam import is_exam_question
 import supabase_store
 from dotenv import load_dotenv
@@ -89,6 +92,45 @@ TERMOS_ODONTO_PT_EN = {
     "mepivacaina": "mepivacaine dental anesthesia",
     "prilocaina": "prilocaine felypressin dental anesthesia",
     "bupivacaina": "bupivacaine dental anesthesia",
+    "ibuprofeno": "ibuprofen",
+    "paracetamol": "acetaminophen",
+    "dipirona": "dipyrone",
+    "analgesico": "postoperative pain analgesics",
+    "anti-inflamatorio": "anti-inflammatory agents",
+    "corticoide": "corticosteroids",
+    "amoxicilina": "amoxicillin",
+    "clindamicina": "clindamycin",
+    "azitromicina": "azithromycin",
+    "antibiotico": "antibiotics",
+    "clorexidina": "chlorhexidine mouthwash",
+    "fluor": "fluoride",
+    "fluorose": "dental fluorosis",
+    "creme dental": "fluoride toothpaste",
+    "dentifricio": "fluoride toothpaste",
+    "verniz fluoretado": "fluoride varnish",
+    "selante": "pit and fissure sealants",
+    "mucosite oral": "oral mucositis prevention",
+    "osteonecrose": "medication-related osteonecrosis of the jaw",
+    "bisfosfonato": "bisphosphonate osteonecrosis of the jaw",
+    "penfigoide": "mucous membrane pemphigoid",
+    "penfigo vulgar": "pemphigus vulgaris",
+    "liquen plano": "oral lichen planus",
+    "candidiase": "oral candidiasis",
+    "leucoplasia": "oral leukoplakia",
+    "herpes": "herpes simplex oral",
+    "xerostomia": "xerostomia",
+    "halitose": "halitosis",
+    "diabetes": "diabetes mellitus",
+    "diabetico": "diabetes mellitus",
+    "hipertenso": "hypertension",
+    "anticoagulante": "anticoagulants dental extraction bleeding",
+    "paralisia cerebral": "cerebral palsy dental care",
+    "crianca": "children",
+    "pulpotomia": "pulpotomy primary molars",
+    "avulsao": "tooth avulsion replantation",
+    "protese total": "complete denture",
+    "protese": "dental prosthesis",
+    "ceramica": "dental ceramics",
     "gestante": "pregnancy pregnant women dental management local anesthesia",
     "gestantes": "pregnant women dental care anesthesia",
     "endocardite infecciosa": "infective endocarditis antibiotic prophylaxis dental",
@@ -191,6 +233,19 @@ def is_generic(word: str) -> bool:
 MIN_TERM_COVERAGE = 0.4
 MIN_SIMILARITY = 0.3
 FULL_TEXT_BONUS = 0.2
+
+# Teste interno de 25/12/2026 (28 perguntas, notas às cegas, sem validação de especialista): com 4 por base e só
+# palavras, 55 de 142 artigos escolhidos respondiam à pergunta. Com estes números, 80
+CANDIDATES_PER_SOURCE = 10
+ENOUGH_RESULTS = 4             # com isso, não faz outra consulta à mesma base só para completar a lista
+SIMILARITY_WEIGHT = 3.0
+SIMILARITY_CANDIDATES = 16     # os melhores por palavras; comparar o sentido de todos demoraria o dobro
+TYPICAL_SIMILARITY = 0.6       # mantém a nota na mesma escala da busca por palavras
+MIN_BRAZILIAN_SIMILARITY = 0.6
+LIBRARY_SLOTS = 3              # diretrizes e manuais do acervo; sem as vagas, os artigos ao vivo os tiravam da resposta
+LIBRARY_MIN_SCORE = 2.0
+EMBED_BATCH = 8                # lotes pequenos: o servidor gratuito tem pouca memória
+BRAZILIAN_BADGE = "🇧🇷 SciELO Brasil"
 PLANNER_TIMEOUT_SECONDS = 20  # o planejador é só o começo da busca: se demorar, vale usar as regras
 
 # Falhas que deixam a busca incompleta: o app avisa, e o cache guarda por menos tempo ou não guarda
@@ -268,6 +323,11 @@ def _share_access(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         best = min(same, key=lambda c: (order.get(c.get("access"), 2), not c.get("free_url")))
         if best.get("access"):
             chunk.update(access=best["access"], free_url=best.get("free_url", ""))
+        # Volume, páginas e citações: o acervo também pode não ter
+        for field in ARTICLE_FIELDS:
+            value = next((c[field] for c in same if c.get(field) not in (None, "")), None)
+            if value is not None:
+                chunk[field] = value
     return chunks
 
 
@@ -290,6 +350,21 @@ def _merge_duplicates(articles: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]
             base["is_retracted"] = retracted
         merged = [m for m in merged if not any(m is dup for dup in same[1:])]
     return merged
+
+
+def _select_chunks(pool: List[Dict[str, Any]], limit: int, library_slots: int) -> List[Dict[str, Any]]:
+    """Os trechos com maior nota. Diretrizes e manuais do acervo que tratam do tema têm vagas garantidas."""
+    def curated(chunk: Dict[str, Any]) -> bool:
+        return chunk.get("collection") == "referencia" or str(chunk.get("source", "")).startswith("MS_")
+
+    pool = sorted(pool, key=lambda c: -c.get("_score", 0))
+    top = [c for c in pool if c.get("_score", 0) >= 0.6][:limit] or pool[:limit][:3]
+    missing = max(0, library_slots - sum(map(curated, top)))
+    extra = [c for c in pool[len(top):] if curated(c) and c.get("_score", 0) >= LIBRARY_MIN_SCORE][:missing]
+    extra = extra[:sum(not curated(c) for c in top)]
+    for weakest in [c for c in reversed(top) if not curated(c)][:len(extra)]:
+        top = [c for c in top if c is not weakest]
+    return sorted(top + extra, key=lambda c: -c.get("_score", 0))
 
 
 def clean_portuguese_keywords(pt_query: str) -> str:
@@ -346,8 +421,25 @@ def _open_access(work: Dict[str, Any]) -> Dict[str, Any]:
     return {"is_oa": info["is_oa"], "oa_url": info.get("oa_url") or ""}
 
 
+def _citations(work: Dict[str, Any]) -> Dict[str, Any]:
+    """Quantas vezes o artigo foi citado, segundo a OpenAlex. Só aparece na tela: não muda a ordem nem a certeza."""
+    count = work.get("cited_by_count")
+    return {"cited_by": count} if isinstance(count, int) else {}
+
+
+def _biblio(work: Dict[str, Any]) -> Dict[str, str]:
+    """Volume, número e páginas segundo a OpenAlex (só o que ela informar)."""
+    info = work.get("biblio") or {}
+    first, last = str(info.get("first_page") or "").strip(), str(info.get("last_page") or "").strip()
+    pages = f"{first}-{last}" if first and last and first != last else first
+    found = {"volume": str(info.get("volume") or ""), "issue": str(info.get("issue") or ""), "pages": pages}
+    return {field: value for field, value in found.items() if value}
+
+
 class AcademicSearchService:
-    def __init__(self):
+    def __init__(self, embedding_fn: Optional[Callable[[List[str]], Any]] = None):
+        """`embedding_fn`: a mesma do acervo. Sem ela, os artigos são comparados só por palavras."""
+        self.embedding_fn = embedding_fn
         self.pubmed_base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
         self.europe_pmc_base = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
         self.openalex_base = "https://api.openalex.org/works"
@@ -528,11 +620,11 @@ Responda um JSON com os campos:
                     for pid in data.get("esearchresult", {}).get("idlist", []):
                         if pid not in id_list:
                             id_list.append(pid)
-                    if len(id_list) >= max_results:
+                    if len(id_list) >= min(ENOUGH_RESULTS, max_results):
                         return id_list[:max_results]
             except Exception as e:
                 _report(problems, "PubMed", e)
-        return id_list
+        return id_list[:max_results]
 
     def _pubmed_articles(self, id_list: List[str], problems: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
         """Dados e resumos dos artigos, em duas chamadas para a lista toda."""
@@ -571,7 +663,12 @@ Responda um JSON com os campos:
                         "pmcid": pmcid,
                         "title": item.get("title", ""),
                         "authors": authors_str or "Autores não listados",
+                        "authors_full": "; ".join(authors),
                         "journal": item.get("source", "PubMed / MEDLINE"),
+                        "journal_full": item.get("fulljournalname", ""),
+                        "volume": item.get("volume", ""),
+                        "issue": item.get("issue", ""),
+                        "pages": item.get("pages", ""),
                         "year": pubdate,
                         "doi": doi,
                         "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
@@ -646,8 +743,10 @@ Responda um JSON com os campos:
                             continue
                         doi = item.get("doi", "")
                         title = item.get("title", "").rstrip(".")
-                        authors = item.get("authorString", "Autores não informados")
-                        journal = item.get("journalTitle") or item.get("journalInfo", {}).get("journal", {}).get("title", "Europe PMC")
+                        names = [n.strip() for n in item.get("authorString", "").rstrip(". ").split(",") if n.strip()]
+                        authors = ", ".join(names[:3]) + (" et al." if len(names) > 3 else "") or "Autores não informados"
+                        journal_info = item.get("journalInfo") or {}
+                        journal = item.get("journalTitle") or (journal_info.get("journal") or {}).get("title", "Europe PMC")
                         year = str(item.get("pubYear", ""))
 
                         url_art = f"https://europepmc.org/article/{item.get('source', 'MED')}/{art_id}" if art_id else f"https://doi.org/{doi}"
@@ -660,7 +759,12 @@ Responda um JSON com os campos:
                             "pmcid": item.get("pmcid", ""),
                             "title": title,
                             "authors": authors,
+                            "authors_full": "; ".join(names),
                             "journal": journal,
+                            "journal_full": (journal_info.get("journal") or {}).get("title", ""),
+                            "volume": journal_info.get("volume", ""),
+                            "issue": journal_info.get("issue", ""),
+                            "pages": item.get("pageInfo", ""),
                             "year": year,
                             "doi": doi,
                             "url": url_art,
@@ -668,14 +772,13 @@ Responda um JSON com os campos:
                             "has_full_text": item.get("isOpenAccess") == "Y",
                             "pubtypes": (item.get("pubTypeList") or {}).get("pubType", []),
                         })
-                    if len(articles) >= max_results:
-                        articles = articles[:max_results]
+                    if len(articles) >= min(ENOUGH_RESULTS, max_results):
                         break
             except Exception as e:
                 _report(problems, "Europe PMC", e)
                 break  # lenta ou fora do ar: tentar de novo só dobraria a espera
 
-        return articles
+        return articles[:max_results]
 
     # -------------------------------------------------------------
     # 3. BUSCA SCIELO / PERIÓDICOS BRASILEIROS (OPENALEX COM TERMOS LIMPOS)
@@ -709,6 +812,8 @@ Responda um JSON com os campos:
             params = {
                 "search": p["search"],
                 "filter": p["filter"] + ",is_retracted:false",
+                "select": "id,doi,display_name,publication_year,authorships,primary_location,biblio,cited_by_count,"
+                          "is_retracted,open_access,abstract_inverted_index",
                 "per-page": str(max_results + 2),
                 "sort": "relevance_score:desc"
             }
@@ -744,12 +849,15 @@ Responda um JSON com os campos:
                         articles.append({
                             "id": f"scielo_{work_id}",
                             "source_repo": "SciELO / Literatura Brasileira (USP, UNESP, SBPqO)",
-                            "repo_badge": "🇧🇷 SciELO Brasil",
+                            "repo_badge": BRAZILIAN_BADGE,
                             "pmid": "",
                             "pmcid": "",
                             "title": title,
-                            "authors": authors_str or "Autores Brasileiros",
+                            "authors": authors_str or "Autores não informados",
+                            "authors_full": "; ".join(n for n in authors_list if n),
                             "journal": journal_name,
+                            "journal_full": journal_name,
+                            **_biblio(work),
                             "year": year,
                             "doi": doi,
                             "url": url_art,
@@ -757,10 +865,11 @@ Responda um JSON com os campos:
                             "has_full_text": False,  # o app não baixa o texto completo desta base
                             "is_retracted": bool(work.get("is_retracted")),
                             **_open_access(work),
+                            **_citations(work),
                         })
                         if len(articles) >= max_results:
                             break
-                if len(articles) >= max_results:
+                if len(articles) >= min(ENOUGH_RESULTS, max_results):
                     break
             except Exception as e:
                 _report(problems, "SciELO/OpenAlex", e)
@@ -783,14 +892,17 @@ Responda um JSON com os campos:
         problems: Optional[Set[str]] = None
     ) -> List[Dict[str, Any]]:
         """
-        Executa busca em paralelo nas 3 bases (PubMed, Europe PMC, SciELO).
+        Executa busca em paralelo nas 3 bases (PubMed, Europe PMC, SciELO) e ordena pela relação com o tema.
         Recebe `plan` já pronto para não chamar o planejador duas vezes.
         """
         plan = plan or self.build_search_plan(query, api_key=api_key, quota=quota)
         if problems is not None and not plan.get("planned"):
             problems.add(PLANNER)
         articles = self._collect_candidates(plan, source_filter, max_per_source, study_type, problems)
-        return self._clean_candidates(articles, self.find_retracted(articles, problems))
+        articles = self._clean_candidates(articles, self.find_retracted(articles, problems))
+        terms = self._query_terms(plan["en_broad"], plan.get("en_synonyms", ""), plan["pt_clean"])
+        # Se nenhum passar pelos filtros de assunto, mostra o que as bases devolveram: aqui quem escolhe é a pessoa
+        return self.rank_articles(articles, terms, len(articles), plan) or articles
 
     def _collect_candidates(
         self, plan: Dict[str, Any], source_filter: str, max_per_source: int, study_type: str = "all_evidence",
@@ -839,7 +951,7 @@ Responda um JSON com os campos:
         """
         PMIDs e DOIs dos artigos da lista que foram retratados, segundo o PubMed e a OpenAlex.
         Se uma base falhar, vale o que a outra informou. A mesma consulta à OpenAlex (1 crédito) diz se há versão
-        gratuita: essa informação é guardada nos próprios artigos (`is_oa` e `oa_url`).
+        gratuita e quantas vezes o artigo foi citado: isso é guardado nos próprios artigos (`is_oa`, `oa_url`, `cited_by`).
         """
         pmids = sorted({str(a["pmid"]) for a in articles if str(a.get("pmid") or "").isdigit()})
         # Vírgula e | separam filtros na OpenAlex; um DOI com eles quebraria a consulta inteira
@@ -859,7 +971,7 @@ Responda um JSON com os campos:
 
         def check_openalex(batch: List[str]) -> List[str]:
             # O dobro de vagas: dois registros podem ter o mesmo DOI, e um retratado não pode ficar na página seguinte
-            params = {"filter": f"doi:{'|'.join(batch)}", "select": "doi,is_retracted,open_access",
+            params = {"filter": f"doi:{'|'.join(batch)}", "select": "doi,is_retracted,open_access,cited_by_count,biblio",
                       "per-page": str(len(batch) * 2)}
             data = get_json(f"{self.openalex_base}?{urllib.parse.urlencode(params)}")
             works = data["results"]
@@ -867,8 +979,15 @@ Responda um JSON com os campos:
                 _report(problems, RETRACTION_CHECK, "a OpenAlex não devolveu todos os artigos")
             for work in works:
                 info, doi = _open_access(work), normalize_doi(work.get("doi"))
-                if info and not access.get(doi, {}).get("is_oa"):
-                    access[doi] = info
+                known = access.setdefault(doi, {})
+                if info and not known.get("is_oa"):
+                    known.update(info)
+                # Dois registros do mesmo artigo dividem as citações: vale o maior, para não contar em dobro
+                cited = _citations(work).get("cited_by")
+                if cited is not None:
+                    known["cited_by"] = max(cited, known.get("cited_by", 0))
+                for field, value in _biblio(work).items():
+                    known.setdefault(field, value)
             return [normalize_doi(w.get("doi")) for w in works if w.get("is_retracted")]
 
         jobs = [(check_pubmed, pmids[i:i + 50]) for i in range(0, len(pmids), 50)]
@@ -882,7 +1001,10 @@ Responda um JSON com os campos:
                     _report(problems, RETRACTION_CHECK, e)
 
         for art in articles:
-            art.update(access.get(normalize_doi(art.get("doi")), {}))
+            for field, value in access.get(normalize_doi(art.get("doi")), {}).items():
+                # Volume e páginas: vale o que a base do artigo já informou
+                if field not in ("volume", "issue", "pages") or not art.get(field):
+                    art[field] = value
 
         # O mesmo artigo pode ter só PMID em uma base e só DOI em outra: guarda os dois
         for art in articles:
@@ -1036,8 +1158,8 @@ Responda um JSON com os campos:
         self, articles: List[Dict[str, Any]], terms: List[str], max_articles: int, plan: Dict[str, Any]
     ) -> List[Dict[str, Any]]:
         """
-        Ordena os artigos pela aderência do título+resumo aos termos da pergunta,
-        descarta os que não têm relação e mantém diversidade de bases.
+        Descarta os artigos sem relação com a pergunta e ordena os outros pelas palavras, pelo tipo de estudo e pelo
+        sentido do título e do resumo.
         """
         scored = []
         for art in articles:
@@ -1056,8 +1178,11 @@ Responda um JSON com os campos:
         # Nenhum artigo é melhor que um artigo de outro assunto
         relevant = [a for a in scored if a["relevance"] >= 0.25]
         relevant.sort(key=lambda a: -a["relevance"])
+        by_meaning = self._rank_by_meaning(relevant, plan, max_articles)
+        if by_meaning is not None:
+            return by_meaning
 
-        # Uma passada por base antes de repetir a mesma base
+        # Só com palavras: uma passada por base antes de repetir a mesma base
         picked, seen_repos = [], set()
         for art in relevant:
             if art["repo_badge"] not in seen_repos:
@@ -1067,6 +1192,48 @@ Responda um JSON com os campos:
             if art not in picked:
                 picked.append(art)
         return sorted(picked[:max_articles], key=lambda a: -a["relevance"])
+
+    def _embed(self, texts: List[str]) -> np.ndarray:
+        rows = [v for i in range(0, len(texts), EMBED_BATCH) for v in self.embedding_fn(texts[i:i + EMBED_BATCH])]
+        vectors = np.array(rows, dtype=np.float32)
+        return vectors / (np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-9)
+
+    def _rank_by_meaning(
+        self, articles: List[Dict[str, Any]], plan: Dict[str, Any], max_articles: int
+    ) -> Optional[List[Dict[str, Any]]]:
+        """
+        Reordena comparando o sentido do título e do resumo com a busca. `articles` já vem ordenado por palavras.
+        Devolve None se não for possível comparar (vale a ordem por palavras).
+        """
+        if not self.embedding_fn or not articles:
+            return None
+
+        def brazilian(art: Dict[str, Any]) -> bool:
+            return art.get("repo_badge") == BRAZILIAN_BADGE
+
+        size = max(SIMILARITY_CANDIDATES, max_articles)
+        pool = articles[:size] + [a for a in articles[size:] if brazilian(a)][:4]
+        queries = [f"{plan['en_broad']} {plan.get('en_synonyms', '')}".strip(), plan.get("pt_clean") or plan["en_broad"]]
+        try:
+            vectors = self._embed(queries + [f"{a.get('title', '')}. {a.get('abstract', '')}" for a in pool])
+        except Exception as e:
+            print(f"Comparação por sentido indisponível, usando só palavras: {e}")
+            return None
+        # O modelo entende melhor inglês: um artigo em português só recebe nota justa comparado com os termos em português
+        similarities = (vectors[2:] @ vectors[:2].T).max(axis=1)
+        for art, similarity in zip(pool, similarities):
+            art["similarity"] = round(float(similarity), 3)
+            art["word_relevance"] = art["relevance"]
+            art["relevance"] = round(art["relevance"] + SIMILARITY_WEIGHT * (art["similarity"] - TYPICAL_SIMILARITY), 3)
+        pool.sort(key=lambda a: -a["relevance"])
+
+        picked = pool[:max_articles]
+        # Um artigo brasileiro que trata do assunto tem lugar garantido, no lugar do último da lista
+        if len(picked) > 2 and not any(brazilian(a) for a in picked):
+            local = next((a for a in pool if brazilian(a) and a["similarity"] >= MIN_BRAZILIAN_SIMILARITY), None)
+            if local:
+                picked[-1] = local
+        return picked
 
     def search_library(self, rag: Any, plan: Dict[str, Any], top_k: int) -> List[Dict[str, Any]]:
         """Trechos do acervo que realmente tratam do assunto (pode não haver nenhum)."""
@@ -1116,7 +1283,8 @@ Responda um JSON com os campos:
         local_rag: Optional[Any] = None,
         history: Optional[List[Dict[str, Any]]] = None,
         max_chunks: int = 8,
-        quota: Any = None
+        quota: Any = None,
+        on_step: Optional[Callable[[str], None]] = None
     ) -> Dict[str, Any]:
         """
         RAG Híbrido:
@@ -1124,7 +1292,10 @@ Responda um JSON com os campos:
         2. Consulta PubMed, Europe PMC e SciELO em paralelo, com mais candidatos do que o necessário.
         3. Filtra os artigos pela aderência à pergunta e baixa o conteúdo deles em paralelo.
         4. Junta trechos dos artigos e do Compêndio local e mantém só os mais relevantes para o núcleo da pergunta.
+        `on_step` recebe o nome de cada etapa quando ela começa: "plan", "search", "select" e "read".
         """
+        step = on_step or (lambda name: None)
+        step("plan")
         plan = self.build_search_plan(question, api_key=api_key, history=history, quota=quota)
         problems: Set[str] = set() if plan.get("planned") else {PLANNER}
         core_question = plan.get("core_question") or question
@@ -1133,7 +1304,7 @@ Responda um JSON com os campos:
         intent = plan["intent"]
         plans = self._split_topics(plan)
         # Questão com vários assuntos: menos fontes por assunto, para caber todos
-        per_source, chunks_per_topic = (4, max_chunks) if len(plans) == 1 else (3, 3)
+        per_source, chunks_per_topic = (CANDIDATES_PER_SOURCE, max_chunks) if len(plans) == 1 else (8, 3)
         articles_per_topic = max_articles if len(plans) == 1 else 2
 
         # Cada busca na OpenAlex gasta 10 dos 1.000 créditos diários sem chave (são 10.000 com a chave gratuita).
@@ -1141,9 +1312,11 @@ Responda um JSON com os campos:
         if len(plans) > 1 and source_filter == "all" and not supabase_store.setting("OPENALEX_API_KEY"):
             source_filter = "international"
 
+        step("search")
         with ThreadPoolExecutor(max_workers=len(plans)) as executor:
             groups = list(executor.map(
                 lambda p: self._collect_candidates(p, source_filter, per_source, problems=problems), plans))
+        step("select")
         retracted = self.find_retracted([a for group in groups for a in group], problems)
 
         picks = []
@@ -1154,6 +1327,7 @@ Responda um JSON com os campos:
 
         # O mesmo artigo pode servir a dois assuntos: baixa uma vez só
         unique = {a["id"]: a for _, _, arts in picks for a in arts}
+        step("read")
         with ThreadPoolExecutor(max_workers=5) as executor:
             contents = dict(zip(unique, executor.map(
                 lambda a: self.fetch_article_content(a, problems), unique.values())))
@@ -1163,8 +1337,7 @@ Responda um JSON com os campos:
             pool = self._build_pool(topic, terms, arts, contents, local_rag, problems)
             # Só os trechos que tratam do núcleo da pergunta. Os repetidos saem depois do corte: nos testes, as vagas
             # que eles deixavam eram ocupadas por trechos mais fracos, às vezes de outro assunto
-            pool.sort(key=lambda c: -c.get("_score", 0))
-            selected += [c for c in pool if c.get("_score", 0) >= 0.6][:chunks_per_topic] or pool[:chunks_per_topic][:3]
+            selected += _select_chunks(pool, chunks_per_topic, LIBRARY_SLOTS if len(plans) == 1 else 1)
         selected = self._unique_chunks(_share_access(selected))
         articles = list(unique.values())
         if len(plans) > 1:
@@ -1177,6 +1350,7 @@ Responda um JSON com os campos:
             "intent": "Questão de prova" if is_exam_question(question) else
                       "Protocolo clínico / passo a passo" if intent == "procedural" else "Síntese de evidências",
             "articles": articles,
+            "analyzed": sum(len(_merge_duplicates(group)) for group in groups),
             "chunks": selected,
             "problems": sorted(problems)
         }
@@ -1224,11 +1398,12 @@ Responda um JSON com os campos:
                     "year": art["year"],
                     "doi": art["doi"],
                     "pmid": art.get("pmid", ""),
-                    **access_info(art),
+                    **article_details(art),
                     "url": art["url"],
                     "repo_badge": art["repo_badge"],
                     "evidence_level": art.get("evidence_level", ""),
                     "evidence_rank": art.get("evidence_rank", 0),
-                    "_score": self._term_coverage(c["text"], terms) * 3.0 + art.get("relevance", 0) + section_bonus + ranking_bonus(art.get("evidence_rank", 0)) * 0.5
+                    # O sentido só escolhe os artigos: somado aqui, ele tirava as diretrizes do acervo da resposta
+                    "_score": self._term_coverage(c["text"], terms) * 3.0 + art.get("word_relevance", art.get("relevance", 0)) + section_bonus + ranking_bonus(art.get("evidence_rank", 0)) * 0.5
                 })
         return pool

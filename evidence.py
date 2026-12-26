@@ -34,12 +34,21 @@ _RULES = [
 
 # Padrões no título, usados só quando a base não informa o tipo (ex.: OpenAlex/SciELO)
 _TITLE_RULES = [
-    (1, r"systematic review|meta-analys|revis[aã]o sistem[aá]tica|metan[aá]lise|guideline|diretriz|consenso"),
+    (1, r"systematic review|meta-analys|umbrella review|revis[aã]o sistem[aá]tica|metan[aá]lise"),
+    # Pesquisa sobre o que as pessoas sabem ou fazem com uma diretriz não é a diretriz
+    (4, r"\bsurvey\b|\bquestionnaire|\bknowledge\b.*\b(?:students?|dentists?|practi[ct])|\bconhecimento d[eo]s? "),
+    (1, r"guideline|diretriz|consenso"),
     (2, r"randomi[sz]ed|randomizad|ensaio cl[ií]nico randomizado"),
     (4, r"cohort|coorte|cross-sectional|transversal|case-control|caso-controle"),
     (6, r"case report|relato de caso"),
     (5, r"\breview\b|revis[aã]o de literatura|revis[aã]o narrativa"),
 ]
+
+
+# O Europe PMC (e às vezes o PubMed) marca revisões sistemáticas só como "Review": o título desfaz a dúvida.
+# O protocolo de uma revisão ainda não tem resultados
+_SYSTEMATIC_TITLE = r"systematic review|meta-analys|umbrella review|revis[aã]o sistem[aá]tica|metan[aá]lise"
+_PROTOCOL_TITLE = r"\bprotocol\b|\bprotocolo\b"
 
 
 # "Retraction:" só com dois-pontos: em odontologia, "retraction" também é afastar a gengiva ou mover dentes
@@ -73,10 +82,15 @@ def classify(pubtypes: Iterable[str], journal: str = "", title: str = "") -> Tup
     title_l = (title or "").lower()
     if re.search(_LAB_TITLE, title_l) and not re.search(r"systematic review|meta-analys", title_l):
         return 7, LEVELS[7]
+    systematic_title = re.search(_SYSTEMATIC_TITLE, title_l) and not re.search(_PROTOCOL_TITLE, title_l)
     for rank, pattern in _RULES:
         if types and re.search(pattern, types):
+            # Um comentário ou carta sobre uma revisão continua sendo opinião, mesmo com "Review" na lista
+            if rank == 5 and systematic_title and not re.search(_RULES[-1][1], types):
+                rank = 1
             return rank, LEVELS[rank]
-    title_l = (title or "").lower()
+    if re.search(_SYSTEMATIC_TITLE, title_l) and not systematic_title:
+        return 0, LEVELS[0]
     for rank, pattern in _TITLE_RULES:
         if re.search(pattern, title_l):
             return rank, LEVELS[rank]
@@ -98,6 +112,15 @@ def access_info(article: Dict[str, Any]) -> Dict[str, str]:
         url = f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{pmcid.replace('PMC', '')}/" if pmcid else article.get("oa_url") or ""
         return {"access": "free", "free_url": url}
     return {"access": "paid" if article.get("is_oa") is False else "unknown", "free_url": ""}
+
+
+# Dados do artigo que vão junto com cada trecho, para o cartão e a referência bibliográfica
+ARTICLE_FIELDS = ("authors_full", "journal_full", "volume", "issue", "pages", "cited_by")
+
+
+def article_details(article: Dict[str, Any]) -> Dict[str, Any]:
+    """Acesso, citações e dados da referência. Só inclui o que a base informou."""
+    return {**access_info(article), **{f: article[f] for f in ARTICLE_FIELDS if article.get(f) not in (None, "")}}
 
 
 def is_abstract(chunk: Dict[str, Any]) -> bool:

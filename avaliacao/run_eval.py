@@ -73,7 +73,8 @@ def main() -> None:
     if args.limit:
         questions = questions[: args.limit]
 
-    rag, academic = OdontoRAG(), AcademicSearchService()
+    rag = OdontoRAG()
+    academic = AcademicSearchService(rag.embedding_fn)
     ensure_reference_library(rag, academic)
     rag.refresh_retracted(academic)
 

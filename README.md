@@ -39,6 +39,18 @@ Dê dois cliques no arquivo **`run.bat`** na pasta do projeto.
 
 ---
 
+## 🔎 Como os artigos são escolhidos
+
+1. Cada base devolve até 10 candidatos. Repetidos e retratados saem da lista.
+2. A ordem considera as palavras da busca, o **sentido** do título e do resumo (modelo `all-MiniLM-L6-v2`, no próprio servidor), o tipo de estudo e o texto completo grátis.
+3. Um artigo brasileiro que trate do tema tem lugar na lista, e as diretrizes e os manuais do acervo têm até 3 vagas entre os trechos enviados à IA.
+
+O número de citações (OpenAlex) **só aparece na tela**: não muda a ordem nem o nível de certeza.
+
+As referências em ABNT, Vancouver e `.ris` (Zotero, Mendeley) usam os dados das bases. O que falta é omitido, então confira antes de entregar.
+
+---
+
 ## 🔒 Limites da chave padrão
 
 Quem não usa a própria chave do Gemini tem **20 usos por dia**, e o site inteiro tem **200**. O administrador conta no total, mas não é bloqueado. Para mudar, defina `LIMITE_DIARIO_USUARIO` e `LIMITE_DIARIO_GERAL` no `.env` ou nos Secrets do Streamlit (entre aspas) e compare com a [cota da sua conta](https://aistudio.google.com/rate-limit).

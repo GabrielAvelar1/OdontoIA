@@ -76,7 +76,7 @@ class AppTests(unittest.TestCase):
             self.assertEqual([link.proto.url for link in self.app.get("link_button")], [info["key_url"]])
 
     def test_sem_usos_gratuitos_avisa_e_nao_mostra_resposta(self):
-        self.search.side_effect = lambda *args: args[-1].allow()
+        self.search.side_effect = lambda *args, **kw: args[-1].allow()
         self.reserve.return_value = "usuario"
         self.app.chat_input[0].set_value("pergunta").run()
         self.assertFalse(self.app.exception)
@@ -151,7 +151,7 @@ class AppTests(unittest.TestCase):
     def test_falha_libera_controles_e_salva_pergunta_com_resposta(self):
         during = {}
 
-        def fail(*args):
+        def fail(*args, **kw):
             during["saved"] = list(self.saved)
             during["locked"] = [call.kwargs["disabled"] for call in self.popover.call_args_list[-3:]]
             raise RuntimeError("falha simulada")
